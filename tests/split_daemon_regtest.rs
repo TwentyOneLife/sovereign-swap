@@ -193,6 +193,13 @@ fn split_build_sign_submit_through_the_daemon() {
         "the known coin is in the scan"
     );
 
+    // 0b) /split/classify checks the coin itself and returns its value.
+    let (code, body) = classify(&addr, &token, &format!(r#"{{"txid":"{sha}","vout":0}}"#));
+    assert_eq!(code, 200, "classify failed: {body}");
+    let c: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(c["needs_split"], json!(true), "{body}");
+    assert!(c["value_sat"].as_u64().unwrap() > 0, "{body}");
+
     // 1) build the unsigned split
     let (code, body) = request(
         &addr,
@@ -236,6 +243,41 @@ fn split_build_sign_submit_through_the_daemon() {
         reason.contains("missing") || reason.contains("inputs-missingorspent"),
         "SHA256 reject reason should be missing inputs, got: {reason}"
     );
+
+    // Regression (2026-12-04 end-user test): Check and Build judged the coin's transaction, not the
+    // coin. A coin already separated, or a txid with the wrong or a missing vout, was reported as
+    // "needs protecting", and the job failed only at submit after a marker had been held for an hour.
+    let (code, body) = classify(&addr, &token, &format!(r#"{{"txid":"{sha}","vout":0}}"#));
+    assert_eq!(
+        code, 422,
+        "an already separated coin must be refused: {body}"
+    );
+    assert!(body.contains("already spent"), "{body}");
+    let (code, body) = classify(&addr, &token, &format!(r#"{{"txid":"{sha}","vout":9}}"#));
+    assert_eq!(
+        code, 422,
+        "an output that does not exist must be refused: {body}"
+    );
+    assert!(body.contains("has no output 9"), "{body}");
+    let (code, body) = classify(&addr, &token, &format!(r#"{{"txid":"{sha}"}}"#));
+    assert_eq!(code, 422, "a txid without its vout must be refused: {body}");
+    assert!(body.contains("vout required"), "{body}");
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/build",
+        &token,
+        &format!(r#"{{"sha_coins":[{{"txid":"{sha}","vout":0}}],"dest":"{dest}"}}"#),
+    );
+    assert_eq!(
+        code, 422,
+        "build must refuse an already separated coin: {body}"
+    );
+    assert!(body.contains("already spent"), "{body}");
+}
+
+fn classify(addr: &str, token: &str, body: &str) -> (u16, String) {
+    request(addr, "POST", "/split/classify", token, body)
 }
 
 /// #314: a pre-fork SHA-Coin held in the DAEMON's own hot funding wallet (not the user's) is split with
