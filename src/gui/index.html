@@ -108,10 +108,10 @@
       </label>
       <details id="sp-adv">
         <summary class="muted" style="cursor:pointer">Advanced: use one specific coin instead of an address</summary>
-        <label title="A specific coin as txid:vout. In Sparrow, UTXOs tab, right-click a coin, copy its transaction id, then add its output number (usually 0), like abcd...:0.">
+        <label title="A specific coin as txid:vout. In Sparrow, UTXOs tab, right-click the coin and choose Copy, Transaction Output: that copies both parts. A transaction id alone is not a coin, and its output number is not always 0.">
           Specific coin (transaction id and output number)
-          <input id="sp-coin" placeholder="e.g. 9f86d0b0ff...:0"
-            title="Sparrow UTXOs tab: right-click a coin, copy its transaction id, then add its output number (e.g. :0).">
+          <input id="sp-coin" placeholder="e.g. 9f86d0b0ff...:12" autocomplete="off" spellcheck="false"
+            title="Sparrow UTXOs tab: right-click the coin, Copy, Transaction Output. It must end in :number.">
         </label>
       </details>
       <label title="A fresh receive address from a BTC (Blake2b) wallet you control, for example Shrike. The separated coin lands here. Leave it blank for a coin held in the swap's own funding wallet: the swap returns the value to that wallet itself.">

@@ -1050,8 +1050,10 @@ impl Daemon {
     /// Coin-split service (P5), read-only: classify a UTXO on the Blake2b chain as a pre-fork
     /// **SHA-Coin** (exists on both chains, replayable, needs splitting) or a post-fork
     /// **Blake2b-Coin** (chain-specific). Moves nothing; it only reads the Blake2b node. Body:
-    /// `{"txid": "...", "vout": N}`. The money-moving steps (build the separating PSBT, verify
-    /// separation on the SHA256 node) are separate endpoints.
+    /// `{"txid": "...", "vout": N}`, both required. It checks the coin itself, not only its transaction:
+    /// the output must exist and be unspent on the Blake2b chain, and its value is returned. The
+    /// money-moving steps (build the separating PSBT, verify separation on the SHA256 node) are separate
+    /// endpoints.
     fn split_classify(&self, body: &[u8]) -> (u16, Value) {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "body must be JSON"}));
@@ -1059,7 +1061,10 @@ impl Daemon {
         let Some(txid) = req["txid"].as_str() else {
             return (422, json!({"error": "txid required"}));
         };
-        let vout = req["vout"].as_u64().unwrap_or(0);
+        // No default: a txid without its vout used to become output 0, a different coin (2026-12-04).
+        let Some(vout) = req["vout"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
+            return (422, json!({"error": "vout required: a coin is txid:vout"}));
+        };
         // Snapshot the node config, then release the state lock before any network I/O.
         let (node, user, pass, ca, tor_socks, fork_height) = {
             let s = &self.state.lock().unwrap().settings;
@@ -1076,23 +1081,24 @@ impl Daemon {
             Ok(c) => c,
             Err(e) => return (502, json!({"error": format!("Blake2b node: {e}")})),
         };
-        let src = match crate::split::NodeTxSource::new(&client) {
-            Ok(s) => s,
-            Err(e) => return (502, json!({"error": e.to_string()})),
-        };
-        match crate::split::classify(&src, fork_height, txid, crate::split::DEFAULT_MAX_LOOKUPS) {
-            Ok(kind) => (
+        match crate::split::prepare_input(&client, fork_height, txid, vout) {
+            Ok(p) => (
                 200,
                 json!({
                     "txid": txid,
                     "vout": vout,
-                    "kind": match kind {
+                    "value_sat": p.input.value_sat,
+                    "kind": match p.input.kind {
                         crate::split::CoinKind::ShaCoin => "sha_coin",
                         crate::split::CoinKind::Blake2bCoin => "blake2b_coin",
                     },
-                    "needs_split": kind.needs_split(),
+                    "needs_split": p.input.kind.needs_split(),
                 }),
             ),
+            Err(
+                e @ (crate::split::SplitError::NoSuchOutput { .. }
+                | crate::split::SplitError::AlreadySpent { .. }),
+            ) => (422, json!({"error": e.to_string()})),
             // A -5 "no such transaction" on the first fetch means the coin is not on the Blake2b chain
             // at all (#200): the user pasted a post-fork chain-exclusive coin or a wrong txid. That is
             // an ineligible input, not a node fault, so return a plain-language 422 instead of leaking
@@ -1679,6 +1685,16 @@ impl Daemon {
             (dest, dest_str)
         };
 
+        // Check the user's coins before a marker is reserved: a coin that is spent, or a vout that does
+        // not exist, must not hold a marker for an hour, nor be hidden behind "no lendable marker".
+        let mut user_inputs = Vec::new();
+        for (txid, vout) in &coins {
+            match crate::split::prepare_input(&xbtc, fork_height, txid, *vout) {
+                Ok(p) => user_inputs.push(p),
+                Err(e) => return (422, json!({"error": format!("input {txid}:{vout}: {e}")})),
+            }
+        }
+
         // Reserve a marker, auto-scanning the wallet's Blake2b-Coins into the pool if none is free.
         let (job_id, marker) = {
             let mut st = self.split.lock().unwrap();
@@ -1714,14 +1730,9 @@ impl Daemon {
             (job_id.clone(), st.pool.reserved_marker(&job_id).unwrap())
         };
 
-        // Prepare inputs (kinds derived on-chain) and build. On any failure, release the reservation.
+        // Prepare the marker (kind derived on-chain) and build. On any failure, release the reservation.
         let build = (|| -> Result<(String, u64, String, u64), (u16, Value)> {
-            let mut prepared = Vec::new();
-            for (txid, vout) in &coins {
-                let p = crate::split::prepare_input(&xbtc, fork_height, txid, *vout)
-                    .map_err(|e| (422, json!({"error": format!("input {txid}:{vout}: {e}")})))?;
-                prepared.push(p);
-            }
+            let mut prepared = user_inputs;
             prepared.push(
                 crate::split::prepare_input(&xbtc, fork_height, &marker.txid, marker.vout)
                     .map_err(|e| (502, json!({"error": format!("marker: {e}")})))?,

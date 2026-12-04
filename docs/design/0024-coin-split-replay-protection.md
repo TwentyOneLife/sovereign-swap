@@ -44,7 +44,10 @@ the network fee), the fee to the service, and the marker recovered to the servic
 
 ## Endpoints and flow
 
-- `POST /split/classify` — is a coin a replayable pre-fork coin, or already chain-specific?
+- `POST /split/classify` — is a coin a replayable pre-fork coin, or already chain-specific? Takes
+  `txid` and `vout`, both required, and checks the coin itself: the output must exist and be unspent on
+  the Blake2b chain, else a 422 says which (no such output, or already spent, typically already
+  separated). Returns the coin's `value_sat`. `/split/build` applies the same check to every input.
 - `POST /split/build` — reserve a marker, build the **unsigned** PSBT (user's coin + the lent marker,
   each carrying `witness_utxo` and, for non-witness inputs, `non_witness_utxo`, so any signer can sign),
   and return it with a job id.
