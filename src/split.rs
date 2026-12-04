@@ -201,6 +201,55 @@ impl TxSource for NodeTxSource<'_> {
 /// Basis points of the separated value taken as the project fee (0.5%).
 pub const FEE_BPS: u64 = 50;
 
+/// Highest network fee rate a split pays, in sat/vB, whatever the node estimates: a fee spike must not
+/// eat a small coin. A split at this rate still confirms; one that needs more waits for the spike to pass.
+pub const MAX_SPLIT_FEE_RATE: f64 = 50.0;
+
+/// The network fee rate for a split, in sat/vB: the node's estimate, never below the node's own relay
+/// minimum (`mempoolminfee`, which is 1 sat/vB on an idle chain), and never above
+/// [`MAX_SPLIT_FEE_RATE`]. Either input may be missing (a chain too quiet to estimate, or regtest); with
+/// neither, 1 sat/vB, the standard relay minimum. There is no flat minimum fee: a 1,000-sat floor made
+/// a 250 vB split pay 4 sat/vB into blocks that took 1 (2026-12-04).
+pub fn split_fee_rate(estimate_sat_vb: Option<f64>, mempool_min_sat_vb: Option<f64>) -> f64 {
+    let floor = mempool_min_sat_vb.filter(|r| *r > 0.0).unwrap_or(1.0);
+    estimate_sat_vb
+        .filter(|r| *r > 0.0)
+        .unwrap_or(floor)
+        .max(floor)
+        .min(MAX_SPLIT_FEE_RATE.max(floor))
+}
+
+/// Virtual size of a separating transaction, from its actual input and output scripts. Each input is
+/// counted at the upper bound of its signature size, so the fee never falls under the chosen rate and a
+/// rate at the relay minimum still relays. An input type we do not recognise (a script hash) counts as
+/// a 110 vB legacy-style input, which is generous for the multisig it usually hides.
+pub fn split_vsize(inputs: &[ScriptBuf], outputs: &[ScriptBuf]) -> u64 {
+    let input_vb: f64 = inputs
+        .iter()
+        .map(|spk| {
+            if spk.is_p2tr() {
+                57.5
+            } else if spk.is_p2wpkh() {
+                68.5
+            } else if spk.is_p2pkh() {
+                148.0
+            } else if spk.is_p2wsh() {
+                105.0
+            } else {
+                110.0
+            }
+        })
+        .sum();
+    // Each output: 8 value + 1 length + script. Overhead: version, locktime, counts, segwit marker.
+    let output_vb: f64 = outputs.iter().map(|o| 9.0 + o.len() as f64).sum();
+    (10.5 + input_vb + output_vb).ceil() as u64
+}
+
+/// The network fee in sats for `vsize` at `rate_sat_vb`, rounded up.
+pub fn split_network_fee(rate_sat_vb: f64, vsize: u64) -> u64 {
+    (rate_sat_vb * vsize as f64).ceil() as u64
+}
+
 /// A UTXO offered as an input to a separating transaction, with its classified kind and value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitInput {
@@ -966,6 +1015,51 @@ impl SplitState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn addr_spk(addr: &str) -> ScriptBuf {
+        addr.parse::<Address<_>>()
+            .unwrap()
+            .assume_checked()
+            .script_pubkey()
+    }
+
+    /// Regression (2026-12-04): a two-input P2WPKH split with three outputs at the node's 1 sat/vB
+    /// estimate paid a flat 1,000 sats (about 4 sat/vB). It must pay about its size in sats.
+    #[test]
+    fn split_fee_follows_the_estimate_without_a_flat_floor() {
+        let wpkh = addr_spk("bc1qrm2pk0kmgfacft7tf2prevzs95d0g9lyrz3h0k");
+        let tr = addr_spk("bc1pe62v4m0p6njpxn2ej9hx307tm0xlccnxe652vxk9r76g2qync7sqkfly4t");
+        let vsize = split_vsize(&[wpkh.clone(), wpkh.clone()], &[wpkh.clone(), tr, wpkh]);
+        // Measured on mainnet: such a split is 251 vB; the estimate may round up, never down.
+        assert!((251..=260).contains(&vsize), "vsize {vsize}");
+        let fee = split_network_fee(split_fee_rate(Some(1.0), Some(1.0)), vsize);
+        assert_eq!(fee, vsize, "1 sat/vB pays its size, not a flat 1,000");
+        assert!(fee < 1000);
+    }
+
+    #[test]
+    fn split_fee_rate_is_floored_at_the_node_minimum_and_capped() {
+        assert_eq!(split_fee_rate(None, None), 1.0);
+        assert_eq!(split_fee_rate(Some(0.5), Some(1.0)), 1.0);
+        assert_eq!(split_fee_rate(None, Some(2.0)), 2.0);
+        assert_eq!(split_fee_rate(Some(6.0), Some(1.0)), 6.0);
+        assert_eq!(split_fee_rate(Some(500.0), Some(1.0)), MAX_SPLIT_FEE_RATE);
+        // A node minimum above the cap wins: below it the split would not relay at all.
+        assert_eq!(split_fee_rate(Some(80.0), Some(70.0)), 70.0);
+    }
+
+    #[test]
+    fn split_vsize_counts_each_input_type() {
+        let tr = addr_spk("bc1pe62v4m0p6njpxn2ej9hx307tm0xlccnxe652vxk9r76g2qync7sqkfly4t");
+        let pkh = addr_spk("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2");
+        let one_tr = split_vsize(std::slice::from_ref(&tr), std::slice::from_ref(&tr));
+        let one_pkh = split_vsize(&[pkh], &[tr]);
+        assert_eq!(
+            one_pkh - one_tr,
+            91,
+            "legacy input 148 vB against taproot 57.5"
+        );
+    }
 
     /// A mock chain: txid -> TxInfo, for unit-testing the classifier without a node.
     struct Mock(HashMap<&'static str, TxInfo>);

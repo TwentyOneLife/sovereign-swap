@@ -1534,10 +1534,12 @@ function loadSplit() {
       if (dest) body.dest = dest;
       const r = await api("POST", "/split/build", body);
       splitJob.job_id = r.job_id;
+      const cost = "Service fee " + fmtSats(r.fee_sat) + " XBT, network fee " + fmtSats(r.network_fee_sat) +
+        " XBT (" + Number(r.fee_rate_sat_vb).toFixed(1) + " sat/vB).";
       if (r.daemon_signed) {
         // #314: the coin is in the swap's hot funding wallet; there is no PSBT for you to sign. The
         // daemon co-signs the coin and the marker and broadcasts, so submit the built PSBT straight through.
-        step1.textContent = "✓ Built (hot funding-wallet coin). Fee " + fmtSats(r.fee_sat) + " XBT. Co-signing and broadcasting…";
+        step1.textContent = "✓ Built (hot funding-wallet coin). " + cost + " Co-signing and broadcasting…";
         const s = await api("POST", "/split/submit", { job_id: r.job_id, psbt: r.psbt });
         splitJob.txid = s.txid;
         $("#sp-verify-card").classList.remove("hidden");
@@ -1547,7 +1549,7 @@ function loadSplit() {
       }
       $("#sp-psbt").value = r.psbt;
       $("#sp-sign-card").classList.remove("hidden");
-      step1.textContent = "✓ Built. Fee " + fmtSats(r.fee_sat) + " XBT. Sign it in step 3.";
+      step1.textContent = "✓ Built. " + cost + " Sign it in step 3.";
       $("#sp-sign-card").scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) {
       // #321: a coin YOU hold needs a destination; a coin in the swap's own funding wallet does not (the
