@@ -65,6 +65,19 @@ pub enum SplitError {
     Malformed(String),
     /// The ancestry trace exceeded its lookup budget; the coin's kind could not be decided cheaply.
     TooDeep,
+    /// The transaction exists but has no output with this index: usually a txid pasted without its
+    /// `:vout`, or with the wrong one.
+    NoSuchOutput {
+        txid: String,
+        vout: u32,
+        outputs: usize,
+    },
+    /// The output exists but is spent on the Blake2b chain (in a block or the mempool), so there is no
+    /// Blake2b copy left to separate: typically a coin that was already split.
+    AlreadySpent {
+        txid: String,
+        vout: u32,
+    },
 }
 
 impl std::fmt::Display for SplitError {
@@ -73,6 +86,20 @@ impl std::fmt::Display for SplitError {
             SplitError::Rpc(e) => write!(f, "node RPC error: {e:?}"),
             SplitError::Malformed(m) => write!(f, "malformed: {m}"),
             SplitError::TooDeep => write!(f, "ancestry trace exceeded its lookup budget"),
+            SplitError::NoSuchOutput {
+                txid,
+                vout,
+                outputs,
+            } => write!(
+                f,
+                "transaction {txid} has no output {vout} (it has {outputs}, numbered from 0); a coin is \
+                 txid:vout, copy it from your wallet's coin list"
+            ),
+            SplitError::AlreadySpent { txid, vout } => write!(
+                f,
+                "coin {txid}:{vout} is already spent on the Blake2b chain, so there is nothing left to \
+                 separate (it may have been separated already)"
+            ),
         }
     }
 }
@@ -347,7 +374,23 @@ pub fn prepare_input(
     let out = prev_tx
         .output
         .get(vout as usize)
-        .ok_or_else(|| SplitError::Malformed(format!("{txid}:{vout} out of range")))?;
+        .ok_or_else(|| SplitError::NoSuchOutput {
+            txid: txid.to_owned(),
+            vout,
+            outputs: prev_tx.output.len(),
+        })?;
+    // The funding transaction says what the coin was; only the UTXO set says it is still there. Without
+    // this, an already separated coin classifies as a SHA-Coin again and the job fails only at submit.
+    // `include_mempool` so a spend still waiting for a block counts as spent.
+    let utxo = rpc
+        .call("gettxout", json!([txid, vout, true]))
+        .map_err(SplitError::Rpc)?;
+    if utxo.is_null() {
+        return Err(SplitError::AlreadySpent {
+            txid: txid.to_owned(),
+            vout,
+        });
+    }
     let value_sat = out.value.to_sat();
     let script_pubkey = out.script_pubkey.clone();
     let src = NodeTxSource::new(rpc)?;

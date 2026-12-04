@@ -1473,13 +1473,20 @@ function loadSplit() {
     const addrField = ($("#sp-addr").value || "").trim();
     // Advanced path: a specific coin as txid:vout.
     if (coinField) {
-      const [txid, voutS] = coinField.split(":");
-      if (!txid) { step1.textContent = "The coin must be txid:vout."; return; }
+      // Both parts are required. A bare txid used to become output 0, which is a different coin and
+      // often an already spent one (2026-12-04).
+      const m = coinField.match(/^([0-9a-fA-F]{64}):(\d+)$/);
+      if (!m) {
+        step1.textContent = "✗ A coin is txid:vout, for example 9f86…:12. In Sparrow, UTXOs tab: right-click the coin, Copy, Transaction Output.";
+        return;
+      }
+      const txid = m[1].toLowerCase(), vout = Number(m[2]);
       step1.textContent = "Checking the coin…";
       try {
-        const r = await api("POST", "/split/classify", { txid: txid.trim(), vout: Number(voutS || 0) });
-        if (r.needs_split) select(txid.trim(), Number(voutS || 0), "Pre-fork coin, it needs protecting.");
-        else step1.textContent = "This coin is already chain-specific; it does not need protecting.";
+        const r = await api("POST", "/split/classify", { txid, vout });
+        const amount = fmtSats(r.value_sat) + " BTC";
+        if (r.needs_split) select(txid, vout, "Pre-fork coin of " + amount + ", it needs protecting.");
+        else step1.textContent = "This coin (" + amount + ") is already chain-specific; it does not need protecting.";
       } catch (e) { step1.textContent = "✗ " + splitErr(e); }
       return;
     }
