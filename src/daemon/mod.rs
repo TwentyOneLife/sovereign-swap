@@ -1731,7 +1731,9 @@ impl Daemon {
         };
 
         // Prepare the marker (kind derived on-chain) and build. On any failure, release the reservation.
-        let build = (|| -> Result<(String, u64, String, u64), (u16, Value)> {
+        // psbt, project fee, unsigned tx hex, protected value, network fee, network fee rate
+        type Built = (String, u64, String, u64, u64, f64);
+        let build = (|| -> Result<Built, (u16, Value)> {
             let mut prepared = user_inputs;
             prepared.push(
                 crate::split::prepare_input(&xbtc, fork_height, &marker.txid, marker.vout)
@@ -1760,7 +1762,16 @@ impl Daemon {
             };
             let change =
                 parse_addr(&change_str).ok_or((502, json!({"error": "bad change address"})))?;
-            let net_fee = estimate_network_fee(&wallet, prepared.len());
+            let input_scripts: Vec<_> = prepared.iter().map(|p| p.script_pubkey.clone()).collect();
+            let (net_fee, rate) = estimate_network_fee(
+                &wallet,
+                &input_scripts,
+                &[
+                    dest.script_pubkey(),
+                    fee_addr.script_pubkey(),
+                    change.script_pubkey(),
+                ],
+            );
             let psbt =
                 crate::split::build_split_psbt(&prepared, &dest, &fee_addr, &change, net_fee)
                     .map_err(|e| (422, json!({"error": format!("{e}")})))?;
@@ -1786,9 +1797,9 @@ impl Daemon {
                 .map(|p| p.input.value_sat)
                 .sum();
             let fee_sat = crate::split::project_fee_sat(protected_sat, crate::split::FEE_BPS);
-            Ok((psbt, fee_sat, unsigned_hex, protected_sat))
+            Ok((psbt, fee_sat, unsigned_hex, protected_sat, net_fee, rate))
         })();
-        let (psbt, fee_sat, unsigned_hex, protected_sat) = match build {
+        let (psbt, fee_sat, unsigned_hex, protected_sat, network_fee_sat, fee_rate) = match build {
             Ok(v) => v,
             Err(err) => {
                 let mut st = self.split.lock().unwrap();
@@ -1832,6 +1843,10 @@ impl Daemon {
                 "job_id": job_id,
                 "psbt": psbt,
                 "fee_sat": fee_sat,
+                // The network fee the user pays out of their own output, and its rate, so the web app
+                // can show the full cost before the user signs.
+                "network_fee_sat": network_fee_sat,
+                "fee_rate_sat_vb": fee_rate,
                 "marker": {"txid": marker.txid, "vout": marker.vout},
                 // #314: true when the daemon signs the coin inputs itself (a hot funding-wallet coin), so
                 // the GUI skips the "sign in your wallet" step and posts straight to /split/submit.
@@ -2704,18 +2719,28 @@ fn classify_on(
     crate::split::classify(&src, fork_height, txid, crate::split::DEFAULT_MAX_LOOKUPS)
 }
 
-/// A rough network fee for the split: sat/vB from `estimatesmartfee` (fallback 1 sat/vB on a chain that
-/// cannot estimate, e.g. regtest) times an estimated vsize, with a floor so a tiny estimate still clears.
-fn estimate_network_fee(wallet: &Client, n_inputs: usize) -> u64 {
-    let sat_vb = wallet
+/// The split's network fee: the node's `estimatesmartfee` for 6 blocks (economical), floored at its
+/// `mempoolminfee` and capped (`split::split_fee_rate`), times the vsize of this very transaction
+/// (`split::split_vsize`, from its input and output scripts). Returns (fee sats, rate sat/vB).
+fn estimate_network_fee(
+    wallet: &Client,
+    inputs: &[bitcoin::ScriptBuf],
+    outputs: &[bitcoin::ScriptBuf],
+) -> (u64, f64) {
+    let btc_kvb_to_sat_vb = |v: f64| v * 1e8 / 1000.0;
+    let estimate = wallet
         .call("estimatesmartfee", json!([6]))
         .ok()
         .and_then(|v| v["feerate"].as_f64())
-        .map(|btc_kvb| (btc_kvb * 1e8 / 1000.0).ceil() as u64)
-        .filter(|&r| r > 0)
-        .unwrap_or(1);
-    let vsize = (n_inputs as u64) * 110 + 3 * 34 + 11;
-    (sat_vb * vsize).max(1000)
+        .map(btc_kvb_to_sat_vb);
+    let mempool_min = wallet
+        .call("getmempoolinfo", json!([]))
+        .ok()
+        .and_then(|v| v["mempoolminfee"].as_f64())
+        .map(btc_kvb_to_sat_vb);
+    let rate = crate::split::split_fee_rate(estimate, mempool_min);
+    let vsize = crate::split::split_vsize(inputs, outputs);
+    (crate::split::split_network_fee(rate, vsize), rate)
 }
 
 /// The hex of a base64 PSBT's unsigned transaction (what `/split/submit` matches byte-for-byte).

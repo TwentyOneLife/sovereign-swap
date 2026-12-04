@@ -42,6 +42,12 @@ marker it is lending to itself.
 A separating transaction has three outputs: the user's separated value to their address (minus the fee and
 the network fee), the fee to the service, and the marker recovered to the service.
 
+The network fee is the node's 6-block economical estimate, never below the node's `mempoolminfee` and
+never above 50 sat/vB, times the vsize of the actual transaction (worked out from its input and output
+scripts). There is no flat minimum: a flat 1,000 sats made a 250 vB split pay about 4 sat/vB into blocks
+that took 1. `/split/build` returns the fee and its rate (`network_fee_sat`, `fee_rate_sat_vb`) so the
+user sees the whole cost before signing.
+
 ## Endpoints and flow
 
 - `POST /split/classify` — is a coin a replayable pre-fork coin, or already chain-specific? Takes
