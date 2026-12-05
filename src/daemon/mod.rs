@@ -148,6 +148,9 @@ pub struct Daemon {
     /// `split.json`. A reserved marker or a built-but-unsubmitted job must survive a restart, else a
     /// restart could double-lend a marker.
     split: Arc<Mutex<crate::split::SplitState>>,
+    /// The Blake2b node's network, keyed by the node it came from, so the Split tab's address check
+    /// does not ask the node on every keystroke. Refetched when the node setting changes.
+    split_net: Arc<Mutex<Option<(String, bitcoin::Network)>>>,
     /// In-flight async coin-scan jobs (#206): POST /split/scan runs scantxoutset + classify on a
     /// background thread (minutes on mainnet) so the request returns at once with a scan id, and the GUI
     /// polls GET /split/scan/{id}. In-memory only: a scan is cheap to re-run and need not survive a
@@ -226,6 +229,7 @@ impl Daemon {
                 &data_dir.join("split.json"),
             ))),
             scans: Arc::new(Mutex::new(HashMap::new())),
+            split_net: Arc::new(Mutex::new(None)),
             _state_lock: state_lock,
         };
         // If the saved settings are already complete, bring the engine up. A failure here is not fatal
@@ -766,6 +770,8 @@ impl Daemon {
             ("POST", "/split/build") => self.split_build(&req.body),
             ("POST", "/split/submit") => self.split_submit(&req.body),
             ("POST", "/split/cancel") => self.split_cancel(&req.body),
+            ("POST", "/split/check-address") => self.split_check_address(&req.body),
+            ("POST", "/split/markers") => self.split_markers(),
             ("POST", p)
                 if p.starts_with("/offers/")
                     && p.ends_with("/take")
@@ -927,15 +933,7 @@ impl Daemon {
         let xbtc_scan = self.scan_xbtc.lock().unwrap().clone();
         // Split markers from the pool, no node lookup: lendable now, held by an open job, and split
         // change that is never lent. A refill shows here after the next build scans the wallet.
-        let markers = {
-            let mut st = self.split.lock().unwrap();
-            st.expire(unix_now(), crate::split::MARKER_RESERVATION_SECS);
-            json!({
-                "available": st.pool.available_count(),
-                "reserved": st.pool.reserved_count(),
-                "tainted": st.pool.tainted_count(),
-            })
-        };
+        let markers = self.marker_counts();
         json!({
             "markers": markers,
             "btc_node": reachable(&settings.btc_node),
@@ -1932,6 +1930,136 @@ impl Daemon {
     /// built for this job and that the user's inputs use an ALL-family sighash (never ANYONECANPAY), then
     /// co-signs ONLY the marker on the ORIGINAL base64 (so a 0x21 sighash byte is not rewritten),
     /// finalizes and broadcasts, and taints the recovered-marker change so it is never lent again.
+    /// `POST /split/check-address {address, role}`: is this a usable address for the Split tab, so the
+    /// field can turn green or red while the user types. `role` is `source` (the BTC (SHA256) address
+    /// to look up) or `dest` (the BTC (Blake2b) destination, which must not be the service's own fee
+    /// address). For the user, not for safety: Build parses every address again.
+    fn split_check_address(&self, body: &[u8]) -> (u16, Value) {
+        let Ok(req) = serde_json::from_slice::<Value>(body) else {
+            return (400, json!({"error": "body must be JSON"}));
+        };
+        let Some(address) = req["address"].as_str().map(str::trim) else {
+            return (422, json!({"error": "address required"}));
+        };
+        let dest = req["role"].as_str() == Some("dest");
+        let (node, user, pass, ca, tor, fee) = {
+            let s = &self.state.lock().unwrap().settings;
+            (
+                s.xbtc_node.clone(),
+                s.xbtc_rpc_user.clone(),
+                s.xbtc_rpc_pass.clone(),
+                s.xbtc_rpc_ca.clone(),
+                resolve_tor_socks(std::env::var("SWAP_TOR_SOCKS").ok(), &s.tor_socks),
+                s.current_fee_address(Chain::Xbtc),
+            )
+        };
+        let cached = self
+            .split_net
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(n, _)| *n == node)
+            .map(|(_, net)| net);
+        let network = match cached {
+            Some(n) => n,
+            None => {
+                let fetched = connect_client(&node, &user, &pass, &ca, &tor)
+                    .map_err(|e| e.to_string())
+                    .and_then(|c| net_of(&c));
+                match fetched {
+                    Ok(n) => {
+                        *self.split_net.lock().unwrap() = Some((node, n));
+                        n
+                    }
+                    Err(e) => return (502, json!({"error": format!("Blake2b node: {e}")})),
+                }
+            }
+        };
+        let verdict = |valid: bool, reason: &str| (200, json!({"valid": valid, "reason": reason}));
+        let Ok(parsed) = address.parse::<bitcoin::Address<_>>() else {
+            return verdict(false, "not a valid address, check for a typo");
+        };
+        let Ok(parsed) = parsed.require_network(network) else {
+            return verdict(false, "an address for a different network");
+        };
+        if dest {
+            let is_fee = fee
+                .as_deref()
+                .and_then(|f| f.parse::<bitcoin::Address<_>>().ok())
+                .and_then(|f| f.require_network(network).ok())
+                .is_some_and(|f| f == parsed);
+            if is_fee {
+                return verdict(
+                    false,
+                    "this is the service's fee address, use one of your own",
+                );
+            }
+        }
+        verdict(true, "")
+    }
+
+    /// `POST /split/markers`: scan the funding wallet into the marker pool, then return the counts, so
+    /// the Split tab can tell a free marker from none before the user presses Build (a refill is
+    /// otherwise seen only at the next build). After the first scan only new coins cost a lookup.
+    fn split_markers(&self) -> (u16, Value) {
+        let (xn, xu, xp, xca, bn, bu, bp, bca, tor, fork_height, base, keyed, output_only) = {
+            let s = &self.state.lock().unwrap().settings;
+            (
+                s.xbtc_node.clone(),
+                s.xbtc_rpc_user.clone(),
+                s.xbtc_rpc_pass.clone(),
+                s.xbtc_rpc_ca.clone(),
+                s.btc_node.clone(),
+                s.btc_rpc_user.clone(),
+                s.btc_rpc_pass.clone(),
+                s.btc_rpc_ca.clone(),
+                resolve_tor_socks(std::env::var("SWAP_TOR_SOCKS").ok(), &s.tor_socks),
+                s.split_fork_height,
+                format!(
+                    "swap-{}",
+                    self.identity_seed[..4].to_hex_string(Case::Lower)
+                ),
+                s.xbtc_funding.mode == FundingMode::Hot,
+                s.xbtc_funding.is_output_only(),
+            )
+        };
+        if !output_only {
+            let xbtc = match connect_client(&xn, &xu, &xp, &xca, &tor) {
+                Ok(c) => c,
+                Err(e) => return (502, json!({"error": format!("Blake2b node: {e}")})),
+            };
+            let btc = match connect_client(&bn, &bu, &bp, &bca, &tor) {
+                Ok(c) => c,
+                Err(e) => return (502, json!({"error": format!("SHA256 node: {e}")})),
+            };
+            if let Err(e) = crate::split::require_txindex(&btc) {
+                return (502, json!({"error": format!("SHA256 node: {e}")}));
+            }
+            let name = match crate::node::resolve_funding_wallet_name(&xbtc, &base, keyed) {
+                Ok(n) => n,
+                Err(e) => {
+                    return (
+                        502,
+                        json!({"error": format!("resolve Blake2b funding wallet: {e:?}")}),
+                    )
+                }
+            };
+            self.refresh_markers(&xbtc.wallet(&name), &xbtc, &btc, fork_height);
+        }
+        (200, self.marker_counts())
+    }
+
+    /// The marker pool's counts (after expiring stale reservations), for `/status` and the Split tab.
+    fn marker_counts(&self) -> Value {
+        let mut st = self.split.lock().unwrap();
+        st.expire(unix_now(), crate::split::MARKER_RESERVATION_SECS);
+        json!({
+            "available": st.pool.available_count(),
+            "reserved": st.pool.reserved_count(),
+            "tainted": st.pool.tainted_count(),
+        })
+    }
+
     /// `POST /split/cancel {job_id}`: end a job before broadcast and return its marker to the pool at
     /// once, instead of holding it for the full reservation time.
     fn split_cancel(&self, body: &[u8]) -> (u16, Value) {

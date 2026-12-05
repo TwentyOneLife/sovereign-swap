@@ -290,6 +290,7 @@ async function loadStatus() {
   try {
     statusData = await api("GET", "/status");
     renderStatus();
+    if (splitGate) splitGate();
   } catch (e) {
     statusData = null;
     $("#status").textContent = "daemon unreachable";
@@ -555,9 +556,9 @@ function offerForm(o) {
       <div class="warn"><strong>Non-custodial.</strong> Your keys never leave your node; a swap ends claimed or refunded.</div>
       <details style="margin:.4rem 0"><summary class="muted">Send this trade's coins to a specific address (optional)</summary>
         <label title="Where you receive the ${chainShort(o.sell_chain)} you are buying. Leave blank to use your configured payout, or a fresh address from your node wallet.">
-          Receive your ${chainTag(o.sell_chain)} at <input id="f-claim-dest" placeholder="blank = your configured payout"></label>
+          Receive your ${chainTag(o.sell_chain)} at <input id="f-claim-dest" autocomplete="off" spellcheck="false" placeholder="blank = your configured payout"></label>
         <label title="Where your own ${chainShort(o.taker_chain)} refunds if this swap stalls. Leave blank to use your configured payout.">
-          Refund your ${chainTag(o.taker_chain)} to <input id="f-refund-dest" placeholder="blank = your configured payout"></label>
+          Refund your ${chainTag(o.taker_chain)} to <input id="f-refund-dest" autocomplete="off" spellcheck="false" placeholder="blank = your configured payout"></label>
       </details>
       <div class="hidden" id="f-fund-warn"></div>
       <div class="row between">
@@ -583,9 +584,9 @@ function offerForm(o) {
       You receive (<span id="f-recv-coin">${chainShort("btc")}</span>) <input id="f-recv" readonly></label>
     <details style="margin:.4rem 0"><summary class="muted">Send this offer's coins to a specific address (optional)</summary>
       <label title="Where the coin you receive from this swap is sent. Leave blank to use your configured payout, or a fresh address from your node wallet.">
-        Claim destination (<span id="f-claim-coin">${chainShort("btc")}</span>) <input id="f-claim-dest" placeholder="blank = your configured payout"></label>
+        Claim destination (<span id="f-claim-coin">${chainShort("btc")}</span>) <input id="f-claim-dest" autocomplete="off" spellcheck="false" placeholder="blank = your configured payout"></label>
       <label title="Where your own coin refunds if the swap stalls. Leave blank to use your configured payout.">
-        Refund destination (<span id="f-refund-coin">${chainShort("xbtc")}</span>) <input id="f-refund-dest" placeholder="blank = your configured payout"></label>
+        Refund destination (<span id="f-refund-coin">${chainShort("xbtc")}</span>) <input id="f-refund-dest" autocomplete="off" spellcheck="false" placeholder="blank = your configured payout"></label>
     </details>
     <p id="f-eff" class="muted"></p>
     <label title="How many days the offer stays valid. After this it is dropped from the market and can no longer be taken. Leave blank for no explicit expiry (it still ages out if you stop re-announcing).">
@@ -1253,7 +1254,7 @@ async function fillSwapDetail(id, box) {
             `<label>Unsigned PSBT (copy)<textarea readonly rows="3" class="copyable" id="unsigned-psbt">${escapeHtml(s.pending_lock_psbt)}</textarea></label>` +
             `<div class="row" style="justify-content:flex-end;gap:.4rem"><button class="ghost" type="button" id="qr-psbt" title="Show the unsigned PSBT as an animated QR to scan with an air-gapped signer (SeedSigner, Coldcard Q)">Show QR</button><button class="ghost" type="button" id="copy-psbt">Copy</button></div>` +
             `<div id="qr-box" class="hidden" style="text-align:center;margin:.4rem 0"><canvas id="qr-canvas" width="340" height="340" style="max-width:100%;image-rendering:pixelated;background:#fff;border-radius:4px"></canvas><p class="muted" id="qr-label" style="margin:.2rem 0"></p></div>`) +
-        `<label>Signed PSBT (paste)<textarea id="signed-psbt" rows="3" placeholder="cHNidP8B…"></textarea>` +
+        `<label>Signed PSBT (paste)<textarea id="signed-psbt" rows="3" autocomplete="off" spellcheck="false" placeholder="cHNidP8B…"></textarea>` +
         `<span class="muted" style="font-size:.85em">Paste the signed PSBT in Base64 (it starts with <code>cHNidP8B</code>), not a raw transaction.</span></label>` +
         `<div class="row" style="justify-content:space-between;gap:.4rem"><span style="display:flex;gap:.4rem"><button class="ghost" type="button" id="paste-psbt">Paste</button><button class="ghost" type="button" id="scan-psbt" title="Scan the signed PSBT back from an air-gapped signer's QR (camera or image)">Scan QR</button></span><button class="primary" id="submit-psbt">Submit signed PSBT</button></div>` +
         `<p class="muted" id="psbt-msg"></p></div>`
@@ -1446,6 +1447,15 @@ function refresh(tab) {
 // forbids inline onclick), and the per-step <p> shows progress/errors. ----
 let splitJob = null; // { coin: {txid,vout}|null, job_id, txid }
 let splitWired = false;
+let splitGate = null; // set by loadSplit: re-checks which Split buttons can work (called on each status)
+let splitClear = null; // set by loadSplit: clears its fields and state
+// The browser refills form fields on a reload and on back/forward; a new visit must not start from the
+// previous coin, address or signed transaction (2026-12-04 end-user test).
+const SPLIT_FIELDS = ["#sp-addr", "#sp-coin", "#sp-dest", "#sp-psbt", "#sp-signed"];
+window.addEventListener("pageshow", () => {
+  SPLIT_FIELDS.forEach((f) => { const el = $(f); if (el) el.value = ""; });
+  if (splitClear) splitClear();
+});
 function splitErr(e) {
   return "error: " + ((e.data && e.data.error) || e.status || e.message || e);
 }
@@ -1457,18 +1467,133 @@ function loadSplit() {
   splitWired = true;
   splitJob = { coin: null, job_id: null, txid: null };
   const build = $("#sp-build"), step1 = $("#sp-step1"), coinsBox = $("#sp-coins");
+
+  // Each step result reads as a status: green with ✓, red with ✗, plain while in progress. The symbol
+  // stays in the text, so the state does not rest on colour alone.
+  const tone = (p) => {
+    const t = p.textContent;
+    p.classList.toggle("s-ok", t.startsWith("✓"));
+    p.classList.toggle("s-bad", t.startsWith("✗"));
+  };
+  ["#sp-step1", "#sp-step2", "#sp-step3", "#sp-build-why"].forEach((id) => {
+    const p = $(id);
+    new MutationObserver(() => tone(p)).observe(p, { childList: true, characterData: true, subtree: true });
+  });
+
+  // Field frames: none while empty, green when valid, red with a one-line reason under the field. The
+  // daemon checks everything again; this is for the user. fieldOk: true, false, "pending", or
+  // "unchecked" (the daemon could not be asked; no frame, the step may still try).
+  const fieldOk = {};
+  const mark = (el, ok, reason) => {
+    fieldOk[el.id] = ok;
+    el.classList.toggle("f-ok", ok === true);
+    el.classList.toggle("f-bad", ok === false);
+    let why = el.nextElementSibling;
+    if (!why || !why.classList.contains("why")) {
+      why = document.createElement("small");
+      why.className = "why";
+      el.insertAdjacentElement("afterend", why);
+    }
+    why.textContent = ok === false ? "✗ " + reason : "";
+    gate();
+  };
+  // Addresses are checked by the daemon (checksum and network), a moment after typing stops.
+  const watchAddress = (el, role) => {
+    let timer = null, seq = 0;
+    el.addEventListener("input", () => {
+      clearTimeout(timer);
+      const v = el.value.trim(), mine = ++seq;
+      if (!v) return mark(el, null, "");
+      mark(el, "pending", "");
+      timer = setTimeout(async () => {
+        try {
+          const r = await api("POST", "/split/check-address", { address: v, role });
+          if (mine === seq) mark(el, r.valid, r.reason);
+        } catch (e) { if (mine === seq) mark(el, "unchecked", ""); } // the daemon checks at Find/Build
+      }, 400);
+    });
+  };
+  watchAddress($("#sp-addr"), "source");
+  watchAddress($("#sp-dest"), "dest");
+  $("#sp-coin").addEventListener("input", (ev) => {
+    const v = ev.target.value.trim();
+    if (!v) return mark(ev.target, null, "");
+    if (/^[0-9a-fA-F]{64}$/.test(v)) return mark(ev.target, false, "the output number is missing: a coin is txid:vout");
+    const ok = /^[0-9a-fA-F]{64}:\d+$/.test(v);
+    mark(ev.target, ok, "a coin looks like txid:vout, 64 hex characters, a colon and a number");
+  });
+  $("#sp-signed").addEventListener("input", (ev) => {
+    const v = ev.target.value.replace(/\s+/g, "");
+    if (!v) return mark(ev.target, null, "");
+    let ok = false;
+    try { ok = atob(v).startsWith("psbt\xff"); } catch (e) { ok = false; }
+    mark(ev.target, ok, "not a signed transaction (PSBT); paste what your signer exported");
+  });
+
+  // Markers: Build is off when none is free, with the reason in words. The pool learns about a refill
+  // when it scans the wallet, so with none free ask the daemon to scan, at most once a minute.
+  let markerScanAt = 0;
+  const markerWords = (m) => m.reserved > 0
+    ? "✗ All markers are in use by splits in progress. One is free again within the hour, or as soon as one of those splits is submitted or cancelled."
+    : "✗ The service has no marker free right now. Please try again later.";
+  const markers = () => {
+    const m = statusData && statusData.markers;
+    // Only from the tab in view and only once a coin is chosen: that is when the Build gate matters, and
+    // a scan reaches both nodes (several open tabs must not each scan every minute).
+    const wanted = splitJob.coin && document.visibilityState === "visible";
+    if (wanted && m && m.available === 0 && Date.now() - markerScanAt > 60000) {
+      markerScanAt = Date.now();
+      api("POST", "/split/markers").then((r) => { statusData.markers = r; gate(); }).catch(() => {});
+    }
+    return m || null;
+  };
+  // A button is on only when its step can work.
+  const gate = () => {
+    const coinV = $("#sp-coin").value.trim();
+    const usable = (id) => fieldOk[id] === true || fieldOk[id] === "unchecked";
+    $("#sp-classify").disabled = coinV ? fieldOk["sp-coin"] !== true : !usable("sp-addr");
+    const destOk = !$("#sp-dest").value.trim() || usable("sp-dest");
+    const m = markers();
+    // The user's own unsent job holds a marker that their next Build frees (`replaces`), so it does
+    // not count as "none free" for them; else one Build and a reload would lock them out for the hour.
+    const held = splitJob.job_id || sessionStorage.getItem("splitJob");
+    const none = !!m && m.available === 0 && !held;
+    build.disabled = !splitJob.coin || !destOk || none;
+    $("#sp-build-why").textContent = splitJob.coin && none ? markerWords(m) : "";
+    $("#sp-submit").disabled = !splitJob.job_id || fieldOk["sp-signed"] !== true;
+  };
+  splitGate = gate;
   // Any change to the inputs clears a prior coin selection.
-  const reset = () => { splitJob.coin = null; build.disabled = true; coinsBox.innerHTML = ""; step1.textContent = ""; };
+  const reset = () => { splitJob.coin = null; coinsBox.innerHTML = ""; step1.textContent = ""; gate(); };
   ["#sp-addr", "#sp-coin"].forEach((s) => $(s).addEventListener("input", reset));
+  $("#sp-dest").addEventListener("input", gate);
+  splitClear = () => {
+    SPLIT_FIELDS.forEach((f) => { const el = $(f); el.value = ""; mark(el, null, ""); });
+    // The stored job id stays: the next Build sends it as `replaces`, which frees its marker.
+    splitJob = { coin: null, job_id: null, txid: null };
+    coinsBox.innerHTML = "";
+    ["#sp-step1", "#sp-step2", "#sp-step3"].forEach((id) => { $(id).textContent = ""; });
+    $("#sp-sign-card").classList.add("hidden");
+    $("#sp-verify-card").classList.add("hidden");
+    gate();
+  };
+  // The job is broadcast: clear what the user entered, so the next coin starts from empty fields. The
+  // txid stays for Verify.
+  const clearAfterJob = () => {
+    SPLIT_FIELDS.forEach((f) => { const el = $(f); el.value = ""; mark(el, null, ""); });
+    splitJob.coin = null;
+    coinsBox.innerHTML = "";
+    gate();
+  };
   const select = (txid, vout, note) => {
     splitJob.coin = { txid, vout: Number(vout) };
-    build.disabled = false;
     step1.textContent = "✓ " + note + ' Now click "Build the split".';
+    gate();
   };
   const postNote = (n) => (n ? " (" + n + " other coin(s) here are post-fork and already safe.)" : "");
 
   $("#sp-classify").addEventListener("click", async () => {
-    coinsBox.innerHTML = ""; splitJob.coin = null; build.disabled = true;
+    coinsBox.innerHTML = ""; splitJob.coin = null; gate();
     const coinField = ($("#sp-coin").value || "").trim();
     const addrField = ($("#sp-addr").value || "").trim();
     // Advanced path: a specific coin as txid:vout.
@@ -1550,6 +1675,7 @@ function loadSplit() {
       const r = await api("POST", "/split/build", body);
       splitJob.job_id = r.job_id;
       sessionStorage.setItem("splitJob", r.job_id);
+      gate();
       const cost = "Service fee " + fmtSats(r.fee_sat) + " XBT, network fee " + fmtSats(r.network_fee_sat) +
         " XBT (" + Number(r.fee_rate_sat_vb).toFixed(1) + " sat/vB).";
       if (r.daemon_signed) {
@@ -1560,6 +1686,7 @@ function loadSplit() {
         splitJob.txid = s.txid;
         splitJob.job_id = null;
         sessionStorage.removeItem("splitJob");
+        clearAfterJob();
         $("#sp-verify-card").classList.remove("hidden");
         step1.textContent = "✓ Broadcast on BTC (Blake2b). txid " + s.txid;
         $("#sp-verify-card").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1573,7 +1700,10 @@ function loadSplit() {
       // #321: a coin YOU hold needs a destination; a coin in the swap's own funding wallet does not (the
       // daemon fills it). Turn the bare "dest required" into that explanation instead of a raw error.
       const emsg = (e && e.data && e.data.error) || "";
-      if (/dest required/i.test(emsg)) {
+      if (/no lendable/i.test(emsg)) {
+        markerScanAt = 0;
+        step1.textContent = markerWords((statusData && statusData.markers) || { reserved: 0 });
+      } else if (/dest required/i.test(emsg)) {
         step1.textContent =
           "Enter a BTC (Blake2b) destination address above: this coin is yours to control, so the split needs to know where to send the protected value. (A coin held by the swap's own funding wallet does not need one.)";
       } else {
@@ -1584,6 +1714,7 @@ function loadSplit() {
   $("#sp-scan").addEventListener("click", () =>
     startPsbtScan((psbt) => {
       $("#sp-signed").value = psbt;
+      $("#sp-signed").dispatchEvent(new Event("input"));
       $("#sp-step2").textContent = "✓ Scanned a signed transaction. Review, then Submit.";
     }),
   );
@@ -1596,11 +1727,14 @@ function loadSplit() {
       splitJob.txid = r.txid;
       splitJob.job_id = null;
       sessionStorage.removeItem("splitJob");
+      clearAfterJob();
       $("#sp-verify-card").classList.remove("hidden");
       $("#sp-step2").textContent = "✓ Broadcast on BTC (Blake2b). txid " + r.txid;
       $("#sp-verify-card").scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) { $("#sp-step2").textContent = "✗ " + splitErr(e); }
   });
+  gate();
+
   $("#sp-cancel").addEventListener("click", async () => {
     if (!splitJob.job_id) return;
     $("#sp-step2").textContent = "Cancelling…";
@@ -1612,6 +1746,7 @@ function loadSplit() {
       $("#sp-signed").value = "";
       $("#sp-step2").textContent = "";
       $("#sp-sign-card").classList.add("hidden");
+      mark($("#sp-signed"), null, "");
       step1.textContent = "Cancelled. Nothing was sent; your coin stays where it is.";
     } catch (e) { $("#sp-step2").textContent = "✗ " + splitErr(e); }
   });

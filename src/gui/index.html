@@ -103,7 +103,7 @@
       <h2>1. Your coin, and where to send it</h2>
       <label title="Your BTC (SHA256) address that holds the pre-fork coin, from Sparrow. We look up the coins at this address for you, so you do not have to find a transaction id. Paste a receive address from Sparrow.">
         Your BTC (SHA256) address to protect, from Sparrow
-        <input id="sp-addr" placeholder="a BTC (SHA256) address you control"
+        <input id="sp-addr" autocomplete="off" spellcheck="false" placeholder="a BTC (SHA256) address you control"
           title="We scan this address for its coins. A receive address from Sparrow.">
       </label>
       <details id="sp-adv">
@@ -116,16 +116,17 @@
       </details>
       <label title="A fresh receive address from a BTC (Blake2b) wallet you control, for example Shrike. The separated coin lands here. Leave it blank for a coin held in the swap's own funding wallet: the swap returns the value to that wallet itself.">
         Your BTC (Blake2b) destination address <span class="muted">(leave blank for a coin in the swap's own funding wallet)</span>
-        <input id="sp-dest" placeholder="a BTC (Blake2b) address you control"
+        <input id="sp-dest" autocomplete="off" spellcheck="false" placeholder="a BTC (Blake2b) address you control"
           title="A fresh receive address from a BTC (Blake2b) wallet you control, for example Shrike; the separated coin lands here. Blank is fine for a swap funding-wallet coin.">
       </label>
       <p class="muted">You only need one new address, the BTC (Blake2b) destination. Your BTC (SHA256)
       coin is not moved; it stays put and is safe to spend afterwards.
       <a href="https://twentyonelife.github.io/sovereign-swap/guides/protect-your-coins" target="_blank" rel="noopener noreferrer">How replay protection works</a>.</p>
       <div class="row">
-        <button id="sp-classify" class="ghost" title="Look up the coins at your address (or check the specific coin). Run this first.">1. Find coins to protect</button>
+        <button id="sp-classify" class="ghost" disabled title="Look up the coins at your address (or check the specific coin). Run this first.">1. Find coins to protect</button>
         <button id="sp-build" class="primary" disabled title="Enabled after a pre-fork coin is selected.">2. Build the split</button>
       </div>
+      <p id="sp-build-why" class="muted"></p>
       <div id="sp-coins"></div>
       <p id="sp-step1" class="muted"></p>
     </div>
@@ -135,16 +136,16 @@
       signed result back below. We never see your keys.</p>
       <label title="The unsigned transaction we built. Load it into Sparrow (File, Open Transaction, or paste) and sign it.">
         Unsigned transaction, open this in Sparrow
-        <textarea id="sp-psbt" class="copyable" readonly rows="3" title="Click to select, then copy it into Sparrow."></textarea>
+        <textarea id="sp-psbt" class="copyable" readonly autocomplete="off" rows="3" title="Click to select, then copy it into Sparrow."></textarea>
       </label>
       <label title="Paste the fully-signed transaction Sparrow produced. We check it is exactly the one we built, co-sign the marker when funding is hot (otherwise your signatures are already complete), and broadcast it.">
         Signed transaction, paste it back here
-        <textarea id="sp-signed" rows="3" placeholder="paste the signed transaction from Sparrow"
+        <textarea id="sp-signed" rows="3" autocomplete="off" spellcheck="false" placeholder="paste the signed transaction from Sparrow"
           title="The fully-signed transaction from your signer."></textarea>
       </label>
       <div class="row" style="gap:.4rem">
         <button id="sp-scan" class="ghost" type="button" title="Scan the signed transaction back from an air-gapped signer's QR (camera or image)">Scan QR</button>
-        <button id="sp-submit" class="primary" title="We verify the signed transaction is the one we built, co-sign the marker when funding is hot, and broadcast it on BTC (Blake2b).">Submit and broadcast</button>
+        <button id="sp-submit" class="primary" disabled title="We verify the signed transaction is the one we built, co-sign the marker when funding is hot, and broadcast it on BTC (Blake2b).">Submit and broadcast</button>
         <button id="sp-cancel" class="ghost" type="button" title="Drop this split before it is broadcast. Nothing is sent; your coin stays where it is.">Cancel</button>
       </div>
       <p id="sp-step2" class="muted"></p>

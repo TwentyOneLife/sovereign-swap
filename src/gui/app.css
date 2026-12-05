@@ -85,3 +85,11 @@ th.sortable:hover{color:var(--text)}
   th:nth-child(3),td:nth-child(3){display:none}
   main{padding:1rem .6rem 3rem}
 }
+
+/* Split tab field frames and step status (the ✓/✗ in the text carries the meaning too) */
+input.f-ok,textarea.f-ok{border-color:var(--ok)}
+input.f-bad,textarea.f-bad{border-color:var(--bad)}
+.why{display:block;color:var(--bad);margin-top:.15rem}
+.why:empty{display:none}
+p.s-ok{color:var(--ok)}
+p.s-bad{color:var(--bad)}
