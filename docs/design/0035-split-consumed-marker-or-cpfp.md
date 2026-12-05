@@ -1,6 +1,6 @@
 # 0035 Split: a consumed marker, and how a stuck split is sped up
 
-Status: design, proposed 2026-12-05. Changes [0024](0024-coin-split-replay-protection.md) (the lent-marker
+Status: design, decided 2026-12-05 (B, the consumed marker). Changes [0024](0024-coin-split-replay-protection.md) (the lent-marker
 move). Not yet implemented. Two requests from an end-user test conflict, so they are decided together.
 
 ## Problem
@@ -82,6 +82,7 @@ rare case is the smaller cost.
   replacement built, user-signed, co-signed and accepted by the node as an RBF replacement.
 - The existing taint test for change of earlier splits stays.
 
-## Decision needed
+## Decision
 
-B (proposed) or A. With B: the refill size (about 300 sats) and whether "Speed up" ships with it or later.
+Owner, 2026-12-05: B, the consumed marker. Refill size about 300 sats; "Speed up" is planned with it and may
+follow in a later release if the consumed marker is ready first.

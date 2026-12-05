@@ -1,6 +1,6 @@
 # 0036 Swap lock fee: estimate it, raise a stuck lock, warn before the timelock
 
-Status: design, proposed 2026-12-05. Builds on [0015](0015-safe-swap-lifecycle.md) (the swap lifecycle)
+Status: design, decided 2026-12-05. Builds on [0015](0015-safe-swap-lifecycle.md) (the swap lifecycle)
 and [0017](0017-user-held-signing-psbt-handoff.md) (interactive funding). Not yet implemented.
 
 ## Problem
@@ -67,7 +67,7 @@ counterparty has before the timelock, which is what keeps a swap safe.
   the regtest wallet and accepted as a replacement.
 - The edge-case table row 11 (a slowly confirming lock) gains a two-engine test with a bump.
 
-## Decision needed
+## Decision
 
-The caps (100 and 50 sat/vB proposed), the bump trigger (3 blocks proposed), and whether the warning
-threshold is a quarter of the window.
+Owner, 2026-12-05: as proposed. Caps 100 sat/vB on BTC (SHA256) and 50 on BTC (Blake2b), a bump after 3
+blocks, the warning at a quarter of the window.

@@ -1,6 +1,6 @@
 # 0033 Split: look up an address's coins through the Electrum server
 
-Status: design, proposed 2026-12-05. Builds on [0024](0024-coin-split-replay-protection.md) (the split
+Status: design, decided 2026-12-05 (no wallet descriptor; see Decision). Builds on [0024](0024-coin-split-replay-protection.md) (the split
 service) and [0016](0016-electrum-chain-backend.md) (the Electrum client). Not yet implemented.
 
 ## Problem
@@ -26,15 +26,11 @@ design 0016) and a per-chain endpoint setting (`xbtc_electrum`).
    normal request: no scan job, no polling.
 2. **Several addresses per Check.** A comma or newline separated list, looked up one after the other (the
    pairing with destinations is design 0034). A cap of 20 addresses per Check.
-3. **A whole wallet as a descriptor.** Accept an output descriptor, as Sparrow exports it
-   (`wpkh([fingerprint/84h/0h/0h]xpub.../0/*)`, also `tr`, `pkh`, `sh(wpkh)`). The node derives the
-   addresses itself (`getdescriptorinfo`, then `deriveaddresses` for receive and change), so the daemon
-   carries no derivation code of its own. Standard gap limit: stop after 20 unused addresses in a row,
-   checked with `blockchain.scripthash.get_history`.
-4. **`scantxoutset` stays as the fallback** when no BTC (Blake2b) Electrum endpoint is set. It keeps the
+3. **`scantxoutset` stays as the fallback** when no BTC (Blake2b) Electrum endpoint is set. It keeps the
    background job, and gains a cancel (`scantxoutset abort`) and the progress the node reports
    (`scantxoutset status`), so the hour is at least visible.
-5. **The specific-coin field** (`txid:vout`) stays as it is; it is already fast (one lookup).
+4. **The specific-coin field** (`txid:vout`) stays as it is and remains the main path: it is already fast
+   (one lookup), and it is what the end-user test used.
 
 ## Alternatives considered
 
@@ -42,31 +38,32 @@ design 0016) and a per-chain endpoint setting (`xbtc_electrum`).
   and a node patch is out of proportion.
 - **A wallet import** (`importdescriptors` into a scratch watch-only wallet, then `rescanblockchain`):
   as slow as a scan, and it leaves user descriptors in the node's wallet directory.
+- **A whole wallet as an output descriptor (xpub)**, the node deriving addresses up to a gap limit: one
+  entry for a whole wallet, but it shows the operator every address of that wallet, past and future, and
+  the specific-coin field already covers the need. Rejected.
 - **Electrum on the SHA256 side**: the coin must be unspent on BTC (Blake2b) for the split, which is
   where its twin is moved, so the BTC (Blake2b) Electrum server is the one that answers the question.
 
 ## Risks
 
 - **Privacy of the lookup.** The operator's Electrum server learns which addresses a user checked, the
-  same as with `scantxoutset` on the operator's node today. A descriptor reveals far more: every address
-  of the wallet, past and future. The Split tab must say so next to the descriptor field, and the daemon
-  must not log or persist descriptors or address lists (they live only for the request).
+  same as with `scantxoutset` on the operator's node today. The daemon must not log or persist address
+  lists (they live only for the request).
 - **Electrum trust.** Electrum returns what it indexed; a stale or lying server could hide or invent a
   coin. Every coin is re-checked on the node (`prepare_input`), so an invented coin is refused, and the
   user can always fall back to the specific-coin field for a coin Electrum missed.
-- **Load.** A descriptor with a long history means many `get_history` calls. The gap limit, the address
-  cap and one lookup at a time per request bound it.
+- **Load.** The address cap and one lookup at a time per request bound it.
 
 ## Test plan
 
-- Unit: scripthash of each address type (the existing vector tests), descriptor parsing errors, the gap
-  limit stopping rule against a canned Electrum responder (the pattern `electrum.rs` tests already use).
+- Unit: scripthash of each address type (the existing vector tests), list parsing and the cap, coins
+  returned by a canned Electrum responder (the pattern `electrum.rs` tests already use).
 - Regtest: the existing split regtest pair with an Electrum server is not available in CI, so the lookup
   runs against the canned responder, and `prepare_input` against the real node; the fallback path keeps
   its current regtest.
-- Live, once: Check an address and a Sparrow descriptor against the operator's Shulcrum; time it.
+- Live, once: Check an address against the operator's Shulcrum; time it.
 
-## Decision needed
+## Decision
 
-Whether a descriptor (whole wallet) belongs in the hosted service at all, given what it reveals to the
-operator, or only in a self-hosted client. The address list is useful either way.
+Owner, 2026-12-05: no wallet descriptor. Address lists through Electrum, with the specific-coin field as the
+main path.

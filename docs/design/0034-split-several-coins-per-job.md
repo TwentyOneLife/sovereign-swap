@@ -1,6 +1,6 @@
 # 0034 Split: several coins in one job
 
-Status: design, proposed 2026-12-05. Builds on [0024](0024-coin-split-replay-protection.md) and
+Status: design, decided 2026-12-05 (cap 20 coins). Builds on [0024](0024-coin-split-replay-protection.md) and
 [0033](0033-split-address-lookup-through-electrum.md) (address lists). Not yet implemented.
 
 ## Problem
@@ -71,6 +71,6 @@ never a mix; the history entry already stores a list of inputs.
   and broadcast; rejected on SHA256 for missing inputs, as today.
 - Browser: the pairing warning and per-entry frames, driven against a mock as in sovereign-swap#342.
 
-## Decision needed
+## Decision
 
-The coin cap (20 proposed) and whether the fee share is proportional (proposed) or equal per destination.
+Owner, 2026-12-05: a cap of 20 coins per job. Fees shared in proportion to value, as proposed.
