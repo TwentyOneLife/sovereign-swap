@@ -1485,7 +1485,12 @@ function loadSplit() {
       try {
         const r = await api("POST", "/split/classify", { txid, vout });
         const amount = fmtSats(r.value_sat) + " BTC";
-        if (r.needs_split) select(txid, vout, "Pre-fork coin of " + amount + ", it needs protecting.");
+        // Too small: its 0.5% service fee would be under the network's dust limit, so the node would
+        // refuse the transaction after you signed it. Say so now and keep Build off.
+        if (r.needs_split && r.too_small)
+          step1.textContent = "✗ This coin (" + amount + ") is too small for the service: the smallest coin it can separate is " +
+            fmtSats(r.min_value_sat) + " BTC. A BTC (Blake2b) wallet can separate it for free, see "How replay protection works" above.";
+        else if (r.needs_split) select(txid, vout, "Pre-fork coin of " + amount + ", it needs protecting.");
         else step1.textContent = "This coin (" + amount + ") is already chain-specific; it does not need protecting.";
       } catch (e) { step1.textContent = "✗ " + splitErr(e); }
       return;

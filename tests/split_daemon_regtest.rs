@@ -199,6 +199,10 @@ fn split_build_sign_submit_through_the_daemon() {
     let c: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(c["needs_split"], json!(true), "{body}");
     assert!(c["value_sat"].as_u64().unwrap() > 0, "{body}");
+    // It also says the smallest coin the service can separate (dust, 2026-12-04): a block reward clears
+    // it, and the minimum is at least where the 0.5% fee output reaches the 294-sat segwit dust limit.
+    assert!(c["min_value_sat"].as_u64().unwrap() >= 58_601, "{body}");
+    assert_eq!(c["too_small"], json!(false), "{body}");
 
     // 1) build the unsigned split
     let (code, body) = request(

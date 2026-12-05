@@ -48,6 +48,14 @@ scripts). There is no flat minimum: a flat 1,000 sats made a 250 vB split pay ab
 that took 1. `/split/build` returns the fee and its rate (`network_fee_sat`, `fee_rate_sat_vb`) so the
 user sees the whole cost before signing.
 
+Every output must clear the dust limit for its address type (Bitcoin Core's standard rule: 330 sats
+to taproot, 294 to native segwit, 546 to legacy), or the node refuses the transaction, and before this
+check it did so only after the user had signed it on their device. The service fee output is the one
+that decides it: 0.5% of the coin reaches 330 sats at 65,801 sats with a taproot fee address. So
+`/split/classify` returns `min_value_sat` and `too_small`, `/split/build` refuses a smaller coin with
+a 422 before any marker is reserved, and the builder re-checks all three outputs. A dust refusal at
+broadcast (a node with a stricter policy) is reported in words, not as the node's error code.
+
 ## Endpoints and flow
 
 - `POST /split/classify` — is a coin a replayable pre-fork coin, or already chain-specific? Takes

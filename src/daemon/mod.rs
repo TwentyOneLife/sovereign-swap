@@ -1066,7 +1066,7 @@ impl Daemon {
             return (422, json!({"error": "vout required: a coin is txid:vout"}));
         };
         // Snapshot the node config, then release the state lock before any network I/O.
-        let (node, user, pass, ca, tor_socks, fork_height) = {
+        let (node, user, pass, ca, tor_socks, fork_height, fee_cfg) = {
             let s = &self.state.lock().unwrap().settings;
             (
                 s.xbtc_node.clone(),
@@ -1075,6 +1075,7 @@ impl Daemon {
                 s.xbtc_rpc_ca.clone(),
                 resolve_tor_socks(std::env::var("SWAP_TOR_SOCKS").ok(), &s.tor_socks),
                 s.split_fork_height,
+                s.current_fee_address(Chain::Xbtc),
             )
         };
         let client = match connect_client(&node, &user, &pass, &ca, &tor_socks) {
@@ -1082,19 +1083,44 @@ impl Daemon {
             Err(e) => return (502, json!({"error": format!("Blake2b node: {e}")})),
         };
         match crate::split::prepare_input(&client, fork_height, txid, vout) {
-            Ok(p) => (
-                200,
-                json!({
-                    "txid": txid,
-                    "vout": vout,
-                    "value_sat": p.input.value_sat,
-                    "kind": match p.input.kind {
-                        crate::split::CoinKind::ShaCoin => "sha_coin",
-                        crate::split::CoinKind::Blake2bCoin => "blake2b_coin",
-                    },
-                    "needs_split": p.input.kind.needs_split(),
-                }),
-            ),
+            Ok(p) => {
+                // The smallest coin the service can separate (dust, 2026-12-04 end-user test), so
+                // the user learns a coin is too small at Check, not after signing. The destination is
+                // not known yet; the coin's own address type stands in for it. Left out when there is
+                // no plain fee address to work it out from.
+                let fee_spk = net_of(&client).ok().and_then(|n| {
+                    fee_cfg
+                        .as_deref()?
+                        .parse::<bitcoin::Address<_>>()
+                        .ok()?
+                        .require_network(n)
+                        .ok()
+                        .map(|a| a.script_pubkey())
+                });
+                let min_value_sat = fee_spk.map(|f| {
+                    split_min_coin_sat(
+                        &client,
+                        std::slice::from_ref(&p.script_pubkey),
+                        &f,
+                        &p.script_pubkey,
+                    )
+                });
+                (
+                    200,
+                    json!({
+                        "txid": txid,
+                        "vout": vout,
+                        "value_sat": p.input.value_sat,
+                        "kind": match p.input.kind {
+                            crate::split::CoinKind::ShaCoin => "sha_coin",
+                            crate::split::CoinKind::Blake2bCoin => "blake2b_coin",
+                        },
+                        "needs_split": p.input.kind.needs_split(),
+                        "min_value_sat": min_value_sat,
+                        "too_small": min_value_sat.is_some_and(|m| p.input.value_sat < m),
+                    }),
+                )
+            }
             Err(
                 e @ (crate::split::SplitError::NoSuchOutput { .. }
                 | crate::split::SplitError::AlreadySpent { .. }),
@@ -1694,6 +1720,24 @@ impl Daemon {
                 Err(e) => return (422, json!({"error": format!("input {txid}:{vout}: {e}")})),
             }
         }
+        // A coin too small to clear dust is refused here too, before a marker is held for it.
+        let user_total: u64 = user_inputs.iter().map(|p| p.input.value_sat).sum();
+        let user_spks: Vec<_> = user_inputs
+            .iter()
+            .map(|p| p.script_pubkey.clone())
+            .collect();
+        let min_coin = split_min_coin_sat(
+            &wallet,
+            &user_spks,
+            &fee_addr.script_pubkey(),
+            &dest.script_pubkey(),
+        );
+        if user_total < min_coin {
+            return (
+                422,
+                json!({"error": format!("this coin is too small for the service: the smallest coin it can separate is {min_coin} sats, this one is {user_total}"), "min_value_sat": min_coin}),
+            );
+        }
 
         // Reserve a marker, auto-scanning the wallet's Blake2b-Coins into the pool if none is free.
         let (job_id, marker) = {
@@ -1990,7 +2034,17 @@ impl Daemon {
             Ok(v) => v.as_str().unwrap_or_default().to_owned(),
             // Keep the job + reservation on a broadcast failure so the user can retry; it expires if
             // abandoned. The marker is committed in this exact tx, so a retry re-broadcasts the same one.
-            Err(e) => return (502, json!({"error": format!("broadcast failed: {e:?}")})),
+            Err(e) => {
+                let raw = format!("{e:?}");
+                // The node's own dust policy can be stricter than the standard rule checked at build.
+                if raw.contains("dust") {
+                    return (
+                        422,
+                        json!({"error": format!("the Blake2b node refused the transaction because one of its outputs is too small to relay (dust); nothing was broadcast and your coin is untouched. The coin is too small for this service ({raw})")}),
+                    );
+                }
+                return (502, json!({"error": format!("broadcast failed: {raw}")}));
+            }
         };
         {
             // Broadcast accepted: the marker is spent and its recovered change is output of THIS tx, so
@@ -2741,6 +2795,24 @@ fn estimate_network_fee(
     let rate = crate::split::split_fee_rate(estimate, mempool_min);
     let vsize = crate::split::split_vsize(inputs, outputs);
     (crate::split::split_network_fee(rate, vsize), rate)
+}
+
+/// The smallest coin the split service can separate, before a marker is chosen: the network fee is
+/// estimated with a native segwit marker and change (what a hot funding wallet lends and recovers to),
+/// so it can differ from the exact build by a few sats; `build_split_psbt` makes the final check.
+fn split_min_coin_sat(
+    node: &Client,
+    user_inputs: &[bitcoin::ScriptBuf],
+    fee_spk: &bitcoin::ScriptBuf,
+    dest_spk: &bitcoin::ScriptBuf,
+) -> u64 {
+    use bitcoin::hashes::Hash as _;
+    let segwit = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
+    let mut inputs = user_inputs.to_vec();
+    inputs.push(segwit.clone());
+    let (net_fee, _) =
+        estimate_network_fee(node, &inputs, &[dest_spk.clone(), fee_spk.clone(), segwit]);
+    crate::split::min_split_value_sat(fee_spk, dest_spk, net_fee)
 }
 
 /// The hex of a base64 PSBT's unsigned transaction (what `/split/submit` matches byte-for-byte).
