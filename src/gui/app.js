@@ -1489,7 +1489,7 @@ function loadSplit() {
         // refuse the transaction after you signed it. Say so now and keep Build off.
         if (r.needs_split && r.too_small)
           step1.textContent = "✗ This coin (" + amount + ") is too small for the service: the smallest coin it can separate is " +
-            fmtSats(r.min_value_sat) + " BTC. A BTC (Blake2b) wallet can separate it for free, see "How replay protection works" above.";
+            fmtSats(r.min_value_sat) + " BTC. A BTC (Blake2b) wallet can separate it for free, see “How replay protection works” above.";
         else if (r.needs_split) select(txid, vout, "Pre-fork coin of " + amount + ", it needs protecting.");
         else step1.textContent = "This coin (" + amount + ") is already chain-specific; it does not need protecting.";
       } catch (e) { step1.textContent = "✗ " + splitErr(e); }
@@ -1544,8 +1544,12 @@ function loadSplit() {
       // wallet the daemon picks one and signs the input itself, so send dest only when you entered one.
       const body = { sha_coins: [splitJob.coin] };
       if (dest) body.dest = dest;
+      // One open job per browser session: the daemon ends the previous unsent job and frees its marker.
+      const prev = splitJob.job_id || sessionStorage.getItem("splitJob");
+      if (prev) body.replaces = prev;
       const r = await api("POST", "/split/build", body);
       splitJob.job_id = r.job_id;
+      sessionStorage.setItem("splitJob", r.job_id);
       const cost = "Service fee " + fmtSats(r.fee_sat) + " XBT, network fee " + fmtSats(r.network_fee_sat) +
         " XBT (" + Number(r.fee_rate_sat_vb).toFixed(1) + " sat/vB).";
       if (r.daemon_signed) {
@@ -1554,6 +1558,8 @@ function loadSplit() {
         step1.textContent = "✓ Built (hot funding-wallet coin). " + cost + " Co-signing and broadcasting…";
         const s = await api("POST", "/split/submit", { job_id: r.job_id, psbt: r.psbt });
         splitJob.txid = s.txid;
+        splitJob.job_id = null;
+        sessionStorage.removeItem("splitJob");
         $("#sp-verify-card").classList.remove("hidden");
         step1.textContent = "✓ Broadcast on BTC (Blake2b). txid " + s.txid;
         $("#sp-verify-card").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1588,9 +1594,25 @@ function loadSplit() {
     try {
       const r = await api("POST", "/split/submit", { job_id: splitJob.job_id, psbt });
       splitJob.txid = r.txid;
+      splitJob.job_id = null;
+      sessionStorage.removeItem("splitJob");
       $("#sp-verify-card").classList.remove("hidden");
       $("#sp-step2").textContent = "✓ Broadcast on BTC (Blake2b). txid " + r.txid;
       $("#sp-verify-card").scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (e) { $("#sp-step2").textContent = "✗ " + splitErr(e); }
+  });
+  $("#sp-cancel").addEventListener("click", async () => {
+    if (!splitJob.job_id) return;
+    $("#sp-step2").textContent = "Cancelling…";
+    try {
+      await api("POST", "/split/cancel", { job_id: splitJob.job_id });
+      splitJob.job_id = null;
+      sessionStorage.removeItem("splitJob");
+      $("#sp-psbt").value = "";
+      $("#sp-signed").value = "";
+      $("#sp-step2").textContent = "";
+      $("#sp-sign-card").classList.add("hidden");
+      step1.textContent = "Cancelled. Nothing was sent; your coin stays where it is.";
     } catch (e) { $("#sp-step2").textContent = "✗ " + splitErr(e); }
   });
   $("#sp-verify").addEventListener("click", async () => {

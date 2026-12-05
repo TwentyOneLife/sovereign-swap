@@ -12,6 +12,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The web app ships as plain script; a syntax error stops the whole UI from loading and no Rust
+      # test sees it. The runner image carries Node.
+      - name: Web app script parses
+        run: node --check src/gui/app.js
       - name: Fetch and verify Bitcoin Core and Knots BLAKE2b
         env:
           GH_TOKEN: ${{ github.token }}

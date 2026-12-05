@@ -204,6 +204,55 @@ fn split_build_sign_submit_through_the_daemon() {
     assert!(c["min_value_sat"].as_u64().unwrap() >= 58_601, "{body}");
     assert_eq!(c["too_small"], json!(false), "{body}");
 
+    // 0c) An unsent build does not hold its marker for the full hour (2026-12-04 end-user test): a new
+    // build from the same session replaces it, and Cancel frees it at once. /status shows the counts.
+    let markers = |addr: &str, token: &str| -> Value {
+        let (code, body) = request(addr, "GET", "/status", token, "");
+        assert_eq!(code, 200, "status failed: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()["markers"].clone()
+    };
+    let build_body = format!(r#"{{"sha_coins":[{{"txid":"{sha}","vout":0}}],"dest":"{dest}"}}"#);
+    let (code, body) = request(&addr, "POST", "/split/build", &token, &build_body);
+    assert_eq!(code, 200, "build failed: {body}");
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let first_id = first["job_id"].as_str().unwrap().to_owned();
+    let m = markers(&addr, &token);
+    assert_eq!(m["reserved"], json!(1), "{m}");
+    let lendable = m["available"].as_u64().unwrap() + 1;
+    let replacing = format!(
+        r#"{{"sha_coins":[{{"txid":"{sha}","vout":0}}],"dest":"{dest}","replaces":"{first_id}"}}"#
+    );
+    let (code, body) = request(&addr, "POST", "/split/build", &token, &replacing);
+    assert_eq!(code, 200, "replacing build failed: {body}");
+    let second: Value = serde_json::from_str(&body).unwrap();
+    let second_id = second["job_id"].as_str().unwrap().to_owned();
+    let m = markers(&addr, &token);
+    assert_eq!(
+        m["reserved"],
+        json!(1),
+        "the replaced job's marker is free again: {m}"
+    );
+    let cancel = |id: &str| {
+        request(
+            &addr,
+            "POST",
+            "/split/cancel",
+            &token,
+            &format!(r#"{{"job_id":"{id}"}}"#),
+        )
+    };
+    assert_eq!(cancel(&first_id).0, 404, "the replaced job is gone");
+    let (code, body) = cancel(&second_id);
+    assert_eq!(code, 200, "cancel failed: {body}");
+    let m = markers(&addr, &token);
+    assert_eq!(m["reserved"], json!(0), "{m}");
+    assert_eq!(m["available"].as_u64().unwrap(), lendable, "{m}");
+    assert_eq!(
+        cancel(&second_id).0,
+        404,
+        "a cancelled job cannot be cancelled again"
+    );
+
     // 1) build the unsigned split
     let (code, body) = request(
         &addr,
@@ -236,6 +285,10 @@ fn split_build_sign_submit_through_the_daemon() {
     assert_eq!(code, 200, "submit failed: {body}");
     let out: Value = serde_json::from_str(&body).unwrap();
     let txid = out["txid"].as_str().unwrap();
+    // The split's change is tainted, never lent again.
+    let m = markers(&addr, &token);
+    assert_eq!(m["tainted"], json!(1), "{m}");
+    assert_eq!(m["reserved"], json!(0), "{m}");
 
     // The move is live on Blake2b; on SHA256 it is rejected for missing inputs (the marker is absent).
     let hex = xbtc.call("getrawtransaction", json!([txid]));

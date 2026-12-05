@@ -892,6 +892,11 @@ pub fn survey_wallet<S: TxSource>(
 /// an abandoned job cannot hold or drain the pool. An hour is ample for signing a PSBT out of band.
 pub const MARKER_RESERVATION_SECS: u64 = 3600;
 
+/// The smallest coin the pool lends as a marker. The marker returns in full as change, so it must clear
+/// that output's dust limit (546 sats at most, for a legacy change address) with a margin. Below this a
+/// marker would fail every build, and as the pool lends the smallest marker first it would block it.
+pub const MIN_MARKER_SAT: u64 = 1_000;
+
 /// A Blake2b-Coin we lend as the separating marker. It is RECOVERED as change by the builder (never
 /// given away), so a marker is a modest UTXO from our own mining.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,27 +928,53 @@ pub struct MarkerPool {
 impl MarkerPool {
     /// Add a marker from our mining. Refused if the coin is the change of a previous split. Returns
     /// whether it was newly added (idempotent for a coin already held or reserved).
+    /// A coin under [`MIN_MARKER_SAT`] is not added (`Ok(false)`).
     pub fn add_marker(&mut self, m: Marker) -> Result<bool, TaintedChange> {
-        if self.tainted.contains(&m.txid) {
+        if self.is_tainted(&m.txid) {
             return Err(TaintedChange);
         }
-        let held = |v: &Marker| v.txid == m.txid && v.vout == m.vout;
-        if self.available.iter().any(held) || self.reserved.values().any(|(r, _)| held(r)) {
+        if m.value_sat < MIN_MARKER_SAT || self.holds(&m.txid, m.vout) {
             return Ok(false);
         }
         self.available.push(m);
         Ok(true)
     }
 
+    /// Whether `txid` is the change of one of our splits (never lendable).
+    pub fn is_tainted(&self, txid: &str) -> bool {
+        self.tainted.contains(txid)
+    }
+
+    /// Whether the pool already holds this coin, available or reserved.
+    pub fn holds(&self, txid: &str, vout: u32) -> bool {
+        let held = |v: &Marker| v.txid == txid && v.vout == vout;
+        self.available.iter().any(held) || self.reserved.values().any(|(r, _)| held(r))
+    }
+
     /// Reserve a marker for `job_id` (idempotent: the same job keeps its marker). `None` if the pool is
-    /// empty. Call [`MarkerPool::expire`] first to reclaim stale reservations.
+    /// empty. Call [`MarkerPool::expire`] first to reclaim stale reservations. Lends the SMALLEST
+    /// marker of at least [`MIN_MARKER_SAT`]: its size does not matter to the split, and big coins stay
+    /// free for other uses.
     pub fn reserve(&mut self, job_id: &str, now: u64) -> Option<Marker> {
         if let Some((m, _)) = self.reserved.get(job_id) {
             return Some(m.clone());
         }
-        let m = self.available.pop()?;
+        let i = self
+            .available
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.value_sat >= MIN_MARKER_SAT)
+            .min_by_key(|(_, m)| m.value_sat)
+            .map(|(i, _)| i)?;
+        let m = self.available.remove(i);
         self.reserved.insert(job_id.to_owned(), (m.clone(), now));
         Some(m)
+    }
+
+    /// Drop a job's reserved marker WITHOUT returning it to the pool: the coin turned out spent or gone
+    /// at build, so lending it again would fail every later build.
+    pub fn discard(&mut self, job_id: &str) -> Option<Marker> {
+        self.reserved.remove(job_id).map(|(m, _)| m)
     }
 
     /// The marker currently reserved for `job_id`, if any (so `/split/submit` can learn which input is
@@ -979,14 +1010,21 @@ impl MarkerPool {
     /// The job broadcast its split: the marker is spent on-chain, so drop the reservation WITHOUT
     /// returning it to the pool, and taint the split's change `change_txid` so the recovered coin can
     /// never become a future marker (privacy). Returns the consumed marker.
+    /// The change is tainted even when the reservation is already gone (cancelled or expired while
+    /// the broadcast was in flight): the split happened, so its change must never be lent.
     pub fn consume(&mut self, job_id: &str, change_txid: String) -> Option<Marker> {
-        let (m, _) = self.reserved.remove(job_id)?;
         self.tainted.insert(change_txid);
-        Some(m)
+        self.reserved.remove(job_id).map(|(m, _)| m)
     }
 
     pub fn available_count(&self) -> usize {
-        self.available.len()
+        self.available
+            .iter()
+            .filter(|m| m.value_sat >= MIN_MARKER_SAT)
+            .count()
+    }
+    pub fn tainted_count(&self) -> usize {
+        self.tainted.len()
     }
     pub fn reserved_count(&self) -> usize {
         self.reserved.len()
@@ -1047,6 +1085,23 @@ pub struct SplitState {
     /// Completed splits, newest appended last (#218). `#[serde(default)]` for backward-compatible load.
     #[serde(default)]
     history: Vec<SplitRecord>,
+    /// Jobs whose `/split/submit` is running right now. In memory only: a cancel must not return a
+    /// marker that may be broadcast this very moment.
+    #[serde(skip)]
+    submitting: HashSet<String>,
+    /// Funding-wallet coins found not to be markers (a pre-fork coin, or one that also exists on
+    /// SHA256), as `"txid:vout"`, so the marker scan does not look them up again. In memory only.
+    #[serde(skip)]
+    not_markers: HashSet<String>,
+}
+
+/// Why a job could not be cancelled.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelRefused {
+    /// No such job, or it already expired, was cancelled or was broadcast.
+    Unknown,
+    /// Its submit is running now; the marker may be on its way to the network.
+    Submitting,
 }
 
 impl SplitState {
@@ -1130,11 +1185,69 @@ impl SplitState {
     /// to the pool and the stale job is dropped. Call before reserving.
     pub fn expire(&mut self, now: u64, timeout: u64) {
         for job_id in self.pool.expire(now, timeout) {
-            self.jobs.remove(&job_id);
-            self.meta.remove(&job_id);
-            self.daemon_inputs.remove(&job_id);
-            self.user_signed_markers.remove(&job_id);
+            self.drop_job(&job_id);
         }
+    }
+
+    fn drop_job(&mut self, job_id: &str) {
+        self.jobs.remove(job_id);
+        self.meta.remove(job_id);
+        self.daemon_inputs.remove(job_id);
+        self.user_signed_markers.remove(job_id);
+    }
+
+    /// Whether the marker scan should look at this funding-wallet coin: not split change, not already
+    /// in the pool, not known to be no marker, and at least [`MIN_MARKER_SAT`].
+    pub fn marker_candidate(&self, txid: &str, vout: u32, value_sat: u64) -> bool {
+        value_sat >= MIN_MARKER_SAT
+            && !self.pool.is_tainted(txid)
+            && !self.pool.holds(txid, vout)
+            && !self.not_markers.contains(&format!("{txid}:{vout}"))
+    }
+
+    /// Remember that a funding-wallet coin is not a marker.
+    pub fn note_not_marker(&mut self, txid: &str, vout: u32) {
+        self.not_markers.insert(format!("{txid}:{vout}"));
+    }
+
+    /// Mark a job's submit as running; `false` if it already is (a second submit of the same job).
+    pub fn begin_submit(&mut self, job_id: &str) -> bool {
+        self.submitting.insert(job_id.to_owned())
+    }
+
+    /// The job's submit ended, whatever the outcome.
+    pub fn end_submit(&mut self, job_id: &str) {
+        self.submitting.remove(job_id);
+    }
+
+    /// The marker a cancellable job holds: the job exists, holds a marker and is not being submitted.
+    /// The caller checks the marker is still unspent on the node before calling [`Self::cancel_job`].
+    pub fn cancellable(&self, job_id: &str) -> Result<Marker, CancelRefused> {
+        if self.submitting.contains(job_id) {
+            return Err(CancelRefused::Submitting);
+        }
+        match (
+            self.jobs.contains_key(job_id),
+            self.pool.reserved_marker(job_id),
+        ) {
+            (true, Some(m)) => Ok(m),
+            _ => Err(CancelRefused::Unknown),
+        }
+    }
+
+    /// End a job before broadcast and return its marker to the pool at once (the user pressed Cancel,
+    /// or started a new build). Re-checks [`Self::cancellable`] under the same lock.
+    pub fn cancel_job(&mut self, job_id: &str) -> Result<Marker, CancelRefused> {
+        let m = self.cancellable(job_id)?;
+        self.pool.release(job_id);
+        self.drop_job(job_id);
+        Ok(m)
+    }
+
+    /// End a job whose marker turned out spent or gone: the marker leaves the pool for good.
+    pub fn discard_job(&mut self, job_id: &str) {
+        self.pool.discard(job_id);
+        self.drop_job(job_id);
     }
 
     /// The job's marker was spent on-chain: drop the job and taint its change (via the pool) so the
@@ -1478,6 +1591,91 @@ mod tests {
     fn build_refuses_without_a_marker() {
         let inputs = [prepared(1, CoinKind::ShaCoin, 1_000_000)];
         assert!(build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).is_err());
+    }
+
+    fn marker_of(n: u8, value_sat: u64) -> Marker {
+        Marker {
+            txid: format!("{n:064x}"),
+            vout: 0,
+            value_sat,
+        }
+    }
+
+    #[test]
+    fn the_pool_lends_the_smallest_marker_of_at_least_the_minimum() {
+        let mut p = MarkerPool::default();
+        p.add_marker(marker_of(1, 50_000)).unwrap();
+        p.add_marker(marker_of(2, 1_000)).unwrap();
+        p.add_marker(marker_of(3, 4_600)).unwrap();
+        // Under the minimum: not added, so never lent.
+        assert_eq!(p.add_marker(marker_of(4, 999)), Ok(false));
+        assert_eq!(p.available_count(), 3);
+        assert_eq!(p.reserve("a", 0).unwrap().value_sat, 1_000);
+        assert_eq!(p.reserve("b", 0).unwrap().value_sat, 4_600);
+        assert_eq!(p.reserve("c", 0).unwrap().value_sat, 50_000);
+        assert!(p.reserve("d", 0).is_none());
+    }
+
+    #[test]
+    fn a_discarded_marker_does_not_come_back() {
+        let mut p = MarkerPool::default();
+        p.add_marker(marker_of(1, 1_000)).unwrap();
+        p.add_marker(marker_of(2, 2_000)).unwrap();
+        assert_eq!(p.reserve("a", 0).unwrap().value_sat, 1_000);
+        p.discard("a");
+        assert_eq!(p.reserve("b", 0).unwrap().value_sat, 2_000);
+        assert_eq!(p.available_count(), 0);
+    }
+
+    #[test]
+    fn cancel_returns_the_marker_at_once_and_ends_the_job() {
+        let mut st = SplitState::default();
+        st.pool.add_marker(marker_of(1, 1_000)).unwrap();
+        st.pool.reserve("a", 0).unwrap();
+        st.set_job("a", "00".to_owned());
+        assert_eq!(st.pool.available_count(), 0);
+        assert_eq!(st.cancel_job("a").unwrap().value_sat, 1_000);
+        assert_eq!(st.pool.available_count(), 1);
+        assert!(st.job("a").is_none());
+        assert_eq!(st.cancel_job("a"), Err(CancelRefused::Unknown));
+    }
+
+    #[test]
+    fn a_job_being_submitted_cannot_be_cancelled() {
+        let mut st = SplitState::default();
+        st.pool.add_marker(marker_of(1, 1_000)).unwrap();
+        st.pool.reserve("a", 0).unwrap();
+        st.set_job("a", "00".to_owned());
+        assert!(st.begin_submit("a"));
+        assert!(
+            !st.begin_submit("a"),
+            "a second submit of the same job is refused"
+        );
+        assert_eq!(st.cancel_job("a"), Err(CancelRefused::Submitting));
+        assert_eq!(st.pool.reserved_count(), 1);
+        st.end_submit("a");
+        st.cancel_job("a").unwrap();
+    }
+
+    #[test]
+    fn split_change_is_tainted_even_after_the_reservation_is_gone() {
+        // A cancel or expiry while the broadcast was in flight must not let the change become a marker.
+        let mut st = SplitState::default();
+        st.pool.add_marker(marker_of(1, 1_000)).unwrap();
+        st.pool.reserve("a", 0).unwrap();
+        st.set_job("a", "00".to_owned());
+        st.cancel_job("a").unwrap();
+        let change = format!("{:064x}", 9);
+        assert!(st.finish_job("a", change.clone()).is_none());
+        assert_eq!(
+            st.pool.add_marker(Marker {
+                txid: change,
+                vout: 2,
+                value_sat: 1_000
+            }),
+            Err(TaintedChange)
+        );
+        assert_eq!(st.pool.tainted_count(), 1);
     }
 
     #[test]
