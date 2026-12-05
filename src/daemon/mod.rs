@@ -765,6 +765,7 @@ impl Daemon {
             ("POST", "/split/verify") => self.split_verify(&req.body),
             ("POST", "/split/build") => self.split_build(&req.body),
             ("POST", "/split/submit") => self.split_submit(&req.body),
+            ("POST", "/split/cancel") => self.split_cancel(&req.body),
             ("POST", p)
                 if p.starts_with("/offers/")
                     && p.ends_with("/take")
@@ -924,7 +925,19 @@ impl Daemon {
         // has collected and their total sats. Zero and present even when no scanner runs.
         let btc_scan = self.scan_btc.lock().unwrap().clone();
         let xbtc_scan = self.scan_xbtc.lock().unwrap().clone();
+        // Split markers from the pool, no node lookup: lendable now, held by an open job, and split
+        // change that is never lent. A refill shows here after the next build scans the wallet.
+        let markers = {
+            let mut st = self.split.lock().unwrap();
+            st.expire(unix_now(), crate::split::MARKER_RESERVATION_SECS);
+            json!({
+                "available": st.pool.available_count(),
+                "reserved": st.pool.reserved_count(),
+                "tainted": st.pool.tainted_count(),
+            })
+        };
         json!({
+            "markers": markers,
             "btc_node": reachable(&settings.btc_node),
             "xbtc_node": reachable(&settings.xbtc_node),
             "chain_health": chain_health,
@@ -1739,50 +1752,65 @@ impl Daemon {
             );
         }
 
-        // Reserve a marker, auto-scanning the wallet's Blake2b-Coins into the pool if none is free.
-        let (job_id, marker) = {
-            let mut st = self.split.lock().unwrap();
-            st.expire(now, crate::split::MARKER_RESERVATION_SECS);
-            let job_id = new_job_id();
-            if st.pool.reserve(&job_id, now).is_none() {
-                for u in list_unspent(&wallet) {
-                    if st.pool.available_count() > 0 {
-                        break;
-                    }
-                    let Ok(kind) = classify_on(&xbtc, fork_height, &u.0) else {
-                        continue;
-                    };
-                    if kind != crate::split::CoinKind::Blake2bCoin {
-                        continue;
-                    }
-                    if crate::split::verify_marker(&btc, &u.0).is_err() {
-                        continue;
-                    }
-                    let _ = st.pool.add_marker(crate::split::Marker {
-                        txid: u.0,
-                        vout: u.1,
-                        value_sat: u.2,
-                    });
-                }
-                if st.pool.reserve(&job_id, now).is_none() {
+        // One open job per browser session: a new build first ends the session's previous job (sent as
+        // `replaces`), so an abandoned build does not hold a marker for the full reservation time.
+        // Best effort: a job being submitted, or whose marker is already spent, is left alone.
+        if let Some(old) = req["replaces"].as_str() {
+            let _ = self.cancel_split_job(old, &xbtc);
+        }
+
+        // Bring every lendable Blake2b-Coin of the funding wallet into the pool, then reserve the
+        // smallest. A marker found spent or gone is dropped from the pool and the next one is tried.
+        self.refresh_markers(&wallet, &xbtc, &btc, fork_height);
+        let mut reserved = None;
+        for _ in 0..3 {
+            let (job_id, marker) = {
+                let mut st = self.split.lock().unwrap();
+                st.expire(now, crate::split::MARKER_RESERVATION_SECS);
+                let job_id = new_job_id();
+                let Some(m) = st.pool.reserve(&job_id, now) else {
+                    let _ = st.save(&self.data_dir.join("split.json"));
                     return (
                         503,
                         json!({"error": "no lendable Blake2b-Coin marker available; fund the swap wallet"}),
                     );
+                };
+                (job_id, m)
+            };
+            match crate::split::prepare_input(&xbtc, fork_height, &marker.txid, marker.vout) {
+                Ok(p) => {
+                    reserved = Some((job_id, p));
+                    break;
+                }
+                Err(
+                    crate::split::SplitError::AlreadySpent { .. }
+                    | crate::split::SplitError::NoSuchOutput { .. },
+                ) => {
+                    let mut st = self.split.lock().unwrap();
+                    st.discard_job(&job_id);
+                    let _ = st.save(&self.data_dir.join("split.json"));
+                }
+                Err(e) => {
+                    let mut st = self.split.lock().unwrap();
+                    st.pool.release(&job_id);
+                    return (502, json!({"error": format!("marker: {e}")}));
                 }
             }
-            (job_id.clone(), st.pool.reserved_marker(&job_id).unwrap())
+        }
+        let Some((job_id, marker_input)) = reserved else {
+            return (
+                503,
+                json!({"error": "no lendable Blake2b-Coin marker available; fund the swap wallet"}),
+            );
         };
+        let marker_out = (marker_input.input.txid.clone(), marker_input.input.vout);
 
-        // Prepare the marker (kind derived on-chain) and build. On any failure, release the reservation.
+        // Build. On any failure, release the reservation.
         // psbt, project fee, unsigned tx hex, protected value, network fee, network fee rate
         type Built = (String, u64, String, u64, u64, f64);
         let build = (|| -> Result<Built, (u16, Value)> {
             let mut prepared = user_inputs;
-            prepared.push(
-                crate::split::prepare_input(&xbtc, fork_height, &marker.txid, marker.vout)
-                    .map_err(|e| (502, json!({"error": format!("marker: {e}")})))?,
-            );
+            prepared.push(marker_input);
             // The marker is recovered to a change address of the funding wallet. A keyed (hot) wallet
             // holds all four descriptor types, so keep its historical bech32 change. A watch-only (cold)
             // wallet may hold only one type, and the node default (legacy on Knots) would error "no legacy
@@ -1891,7 +1919,7 @@ impl Daemon {
                 // can show the full cost before the user signs.
                 "network_fee_sat": network_fee_sat,
                 "fee_rate_sat_vb": fee_rate,
-                "marker": {"txid": marker.txid, "vout": marker.vout},
+                "marker": {"txid": marker_out.0, "vout": marker_out.1},
                 // #314: true when the daemon signs the coin inputs itself (a hot funding-wallet coin), so
                 // the GUI skips the "sign in your wallet" step and posts straight to /split/submit.
                 "daemon_signed": !daemon_owned.is_empty(),
@@ -1904,6 +1932,125 @@ impl Daemon {
     /// built for this job and that the user's inputs use an ALL-family sighash (never ANYONECANPAY), then
     /// co-signs ONLY the marker on the ORIGINAL base64 (so a 0x21 sighash byte is not rewritten),
     /// finalizes and broadcasts, and taints the recovered-marker change so it is never lent again.
+    /// `POST /split/cancel {job_id}`: end a job before broadcast and return its marker to the pool at
+    /// once, instead of holding it for the full reservation time.
+    fn split_cancel(&self, body: &[u8]) -> (u16, Value) {
+        let Ok(req) = serde_json::from_slice::<Value>(body) else {
+            return (400, json!({"error": "body must be JSON"}));
+        };
+        let Some(job_id) = req["job_id"].as_str() else {
+            return (422, json!({"error": "job_id required"}));
+        };
+        let (xn, xu, xp, xca, tor) = {
+            let s = &self.state.lock().unwrap().settings;
+            (
+                s.xbtc_node.clone(),
+                s.xbtc_rpc_user.clone(),
+                s.xbtc_rpc_pass.clone(),
+                s.xbtc_rpc_ca.clone(),
+                resolve_tor_socks(std::env::var("SWAP_TOR_SOCKS").ok(), &s.tor_socks),
+            )
+        };
+        let xbtc = match connect_client(&xn, &xu, &xp, &xca, &tor) {
+            Ok(c) => c,
+            Err(e) => return (502, json!({"error": format!("Blake2b node: {e}")})),
+        };
+        match self.cancel_split_job(job_id, &xbtc) {
+            Ok(()) => (200, json!({"cancelled": job_id})),
+            Err(e) => e,
+        }
+    }
+
+    /// Cancel a split job if it is safe: not being submitted, and its marker still unspent on the
+    /// Blake2b node (mempool included). A marker already spent means the split was broadcast (a submit
+    /// that reported an error but relayed, or a cold-funding user who broadcast it); the job is then
+    /// left to expire, and the change is tainted if its submit completes.
+    fn cancel_split_job(&self, job_id: &str, xbtc: &Client) -> Result<(), (u16, Value)> {
+        let refused = |e| match e {
+            crate::split::CancelRefused::Unknown => (
+                404,
+                json!({"error": "no open job with this id (it expired, was cancelled or was broadcast)"}),
+            ),
+            crate::split::CancelRefused::Submitting => (
+                409,
+                json!({"error": "this job is being submitted now and cannot be cancelled"}),
+            ),
+        };
+        let marker = self
+            .split
+            .lock()
+            .unwrap()
+            .cancellable(job_id)
+            .map_err(refused)?;
+        match xbtc.call("gettxout", json!([marker.txid, marker.vout, true])) {
+            Ok(v) if !v.is_null() => {}
+            Ok(_) => {
+                return Err((
+                    409,
+                    json!({"error": "this job's transaction is already on the network; it cannot be cancelled"}),
+                ))
+            }
+            Err(e) => {
+                return Err((
+                    502,
+                    json!({"error": format!("Blake2b node: could not check the marker: {e:?}")}),
+                ))
+            }
+        }
+        let mut st = self.split.lock().unwrap();
+        st.cancel_job(job_id).map_err(refused)?;
+        let _ = st.save(&self.data_dir.join("split.json"));
+        Ok(())
+    }
+
+    /// Bring every lendable Blake2b-Coin in the funding wallet into the marker pool, so the pool (and
+    /// the counts in `/status`) cover the whole wallet, not just the coin a build happened to need.
+    /// Coins already judged (split change, pooled, known not to be markers, under the minimum) cost no
+    /// lookup; the node lookups run outside the split lock, so a long first scan does not hold up a
+    /// submit. A coin is a marker when it is a Blake2b-Coin and absent on the SHA256 chain. Call only
+    /// after `require_txindex` on `btc`.
+    fn refresh_markers(&self, wallet: &Client, xbtc: &Client, btc: &Client, fork_height: u32) {
+        let mut candidates: Vec<(String, u32, u64)> = {
+            let st = self.split.lock().unwrap();
+            list_unspent(wallet)
+                .into_iter()
+                .filter(|(t, v, sat)| st.marker_candidate(t, *v, *sat))
+                .collect()
+        };
+        candidates.sort_by_key(|c| c.2);
+        let mut found = Vec::new();
+        let mut not_markers = Vec::new();
+        for (txid, vout, value_sat) in candidates {
+            match classify_on(xbtc, fork_height, &txid) {
+                Ok(crate::split::CoinKind::Blake2bCoin) => {}
+                Ok(_) => {
+                    not_markers.push((txid, vout));
+                    continue;
+                }
+                Err(_) => continue, // a lookup error: try again at the next scan
+            }
+            // The caller has checked the SHA256 node's txindex (`require_txindex`), so "absent" is
+            // reliable here; a lookup error is retried at the next scan, never remembered.
+            match crate::split::exists_on_node(btc, &txid) {
+                Ok(false) => found.push(crate::split::Marker {
+                    txid,
+                    vout,
+                    value_sat,
+                }),
+                Ok(true) => not_markers.push((txid, vout)),
+                Err(_) => {}
+            }
+        }
+        let mut st = self.split.lock().unwrap();
+        for (t, v) in not_markers {
+            st.note_not_marker(&t, v);
+        }
+        for m in found {
+            let _ = st.pool.add_marker(m);
+        }
+        let _ = st.save(&self.data_dir.join("split.json"));
+    }
+
     fn split_submit(&self, body: &[u8]) -> (u16, Value) {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "body must be JSON"}));
@@ -1911,6 +2058,17 @@ impl Daemon {
         let (Some(job_id), Some(signed)) = (req["job_id"].as_str(), req["psbt"].as_str()) else {
             return (422, json!({"error": "job_id and psbt required"}));
         };
+        // While the submit runs the job cannot be cancelled: its marker may be on its way to the
+        // network, and returning it to the pool would lend a spent coin.
+        if !self.split.lock().unwrap().begin_submit(job_id) {
+            return (409, json!({"error": "this job is already being submitted"}));
+        }
+        let out = self.split_submit_job(job_id, signed);
+        self.split.lock().unwrap().end_submit(job_id);
+        out
+    }
+
+    fn split_submit_job(&self, job_id: &str, signed: &str) -> (u16, Value) {
         let (expected, marker, owned_inputs, user_signs_marker) = {
             let st = self.split.lock().unwrap();
             let Some(expected) = st.job(job_id).map(str::to_owned) else {

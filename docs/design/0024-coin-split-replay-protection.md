@@ -104,6 +104,20 @@ Markers come from mined Blake2b-Coins, are reserved to one job at a time with a 
 job cannot drain the pool), and a move's recovered change is never reused as a future marker — otherwise
 every user's split would spend the previous one's change and chain all users into one cluster.
 
+- **Whole wallet.** Each build scans the funding wallet and adds every lendable Blake2b-Coin to the pool,
+  not just the first one it finds. Coins already judged cost no lookup, and the lookups run outside
+  the pool lock. A refill therefore shows up at the next build.
+- **Smallest first.** A marker's value only passes through the split, so the pool lends the smallest one
+  of at least 1,000 sats (`MIN_MARKER_SAT`, enough for the returned change to clear dust) and keeps big
+  coins free. A marker found spent or gone at build is dropped from the pool, not returned to it.
+- **Release.** `POST /split/cancel {job_id}` ends a job before broadcast and returns its marker at once,
+  and a build may name the session's previous job as `replaces` to the same effect (the web app keeps one
+  open job per browser session). Both refuse while that job's submit is running, or once its marker is
+  spent on the node (the transaction is already out). The change of a split is tainted even if its job
+  was cancelled or expired meanwhile.
+- **Counts.** `/status` returns `markers: {available, reserved, tainted}` from the pool, with no node
+  lookup, so "0 available, 2 reserved" is not mistaken for an empty wallet.
+
 The whole flow is exercised end to end by regtest tests against a Bitcoin Core + Knots BLAKE2b pair that
 share their pre-fork blocks, including a daemon-level test that drives build → sign → submit → broadcast
 and asserts the move is accepted on Blake2b and rejected on SHA256 for missing inputs.
