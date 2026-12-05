@@ -232,6 +232,15 @@ fn split_build_sign_submit_through_the_daemon() {
     let m: Value = serde_json::from_str(&body).unwrap();
     assert!(m["available"].as_u64().unwrap() >= 1, "{m}");
 
+    // 0b3) /status carries both chains from the daemon's chain watcher (first read at startup).
+    let (code, body) = request(&addr, "GET", "/status", &token, "");
+    assert_eq!(code, 200, "status failed: {body}");
+    let chains = serde_json::from_str::<Value>(&body).unwrap()["chains"].clone();
+    for chain in ["btc", "xbtc"] {
+        assert!(chains[chain]["height"].as_u64().unwrap() > 0, "{chains}");
+        assert!(chains[chain]["mempool_txs"].is_u64(), "{chains}");
+    }
+
     // 0c) An unsent build does not hold its marker for the full hour (2026-12-04 end-user test): a new
     // build from the same session replaces it, and Cancel frees it at once. /status shows the counts.
     let markers = |addr: &str, token: &str| -> Value {

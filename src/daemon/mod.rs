@@ -151,6 +151,11 @@ pub struct Daemon {
     /// The Blake2b node's network, keyed by the node it came from, so the Split tab's address check
     /// does not ask the node on every keystroke. Refetched when the node setting changes.
     split_net: Arc<Mutex<Option<(String, bitcoin::Network)>>>,
+    /// Both chains' state for the web UI's chain status (height, tip time, recent block interval,
+    /// waiting transactions), refreshed by a background thread every [`CHAIN_WATCH_SECS`] so that
+    /// `/status` never waits on a node. Keyed `btc` and `xbtc`; a chain the thread could not read is
+    /// absent.
+    chains: Arc<Mutex<HashMap<&'static str, ChainSnapshot>>>,
     /// In-flight async coin-scan jobs (#206): POST /split/scan runs scantxoutset + classify on a
     /// background thread (minutes on mainnet) so the request returns at once with a scan id, and the GUI
     /// polls GET /split/scan/{id}. In-memory only: a scan is cheap to re-run and need not survive a
@@ -230,6 +235,7 @@ impl Daemon {
             ))),
             scans: Arc::new(Mutex::new(HashMap::new())),
             split_net: Arc::new(Mutex::new(None)),
+            chains: Arc::new(Mutex::new(HashMap::new())),
             _state_lock: state_lock,
         };
         // If the saved settings are already complete, bring the engine up. A failure here is not fatal
@@ -579,6 +585,8 @@ impl Daemon {
 
     fn accept_loop(self, listener: TcpListener) {
         let me = Arc::new(self);
+        let watcher = Arc::clone(&me);
+        std::thread::spawn(move || watcher.watch_chains());
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for stream in listener.incoming().flatten() {
             // At capacity, drop the connection without spawning a thread: a connection flood cannot
@@ -595,6 +603,61 @@ impl Daemon {
                 me.serve_connection(stream);
                 active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
+        }
+    }
+
+    /// Read both chains every [`CHAIN_WATCH_SECS`] into `chains`, and tell the web UI when either has
+    /// a new block (an event on the stream, so open tabs refresh at once, not at their next poll). Runs
+    /// for the daemon's life; a node that cannot be read is dropped from `chains` until it can.
+    fn watch_chains(&self) {
+        loop {
+            let (nodes, tor) = {
+                let s = &self.state.lock().unwrap().settings;
+                (
+                    [
+                        (
+                            "btc",
+                            s.btc_node.clone(),
+                            s.btc_rpc_user.clone(),
+                            s.btc_rpc_pass.clone(),
+                            s.btc_rpc_ca.clone(),
+                        ),
+                        (
+                            "xbtc",
+                            s.xbtc_node.clone(),
+                            s.xbtc_rpc_user.clone(),
+                            s.xbtc_rpc_pass.clone(),
+                            s.xbtc_rpc_ca.clone(),
+                        ),
+                    ],
+                    resolve_tor_socks(std::env::var("SWAP_TOR_SOCKS").ok(), &s.tor_socks),
+                )
+            };
+            let mut new_block = false;
+            for (key, node, user, pass, ca) in nodes {
+                let snap = if node.is_empty() {
+                    None
+                } else {
+                    connect_client(&node, &user, &pass, &ca, &tor)
+                        .ok()
+                        .and_then(|c| chain_snapshot(&c))
+                };
+                let mut chains = self.chains.lock().unwrap();
+                match snap {
+                    Some(snap) => {
+                        let before = chains.get(key).map(|c| c.height);
+                        new_block |= before.is_some_and(|h| h != snap.height);
+                        chains.insert(key, snap);
+                    }
+                    None => {
+                        chains.remove(key);
+                    }
+                }
+            }
+            if new_block {
+                engine::broadcast(&self.events, r#"{"type":"tip"}"#);
+            }
+            std::thread::sleep(Duration::from_secs(CHAIN_WATCH_SECS));
         }
     }
 
@@ -934,8 +997,29 @@ impl Daemon {
         // Split markers from the pool, no node lookup: lendable now, held by an open job, and split
         // change that is never lent. A refill shows here after the next build scans the wallet.
         let markers = self.marker_counts();
+        // Both chains from the watcher's cache (no node lookup here): height, seconds since the last
+        // block, recent average block interval, transactions waiting in the node's mempool.
+        let now = unix_now() as i64;
+        let chains: serde_json::Map<String, Value> = self
+            .chains
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, c)| {
+                (
+                    (*k).to_owned(),
+                    json!({
+                        "height": c.height,
+                        "tip_age_secs": (now - c.tip_time).max(0),
+                        "interval_secs": c.interval_secs,
+                        "mempool_txs": c.mempool_txs,
+                    }),
+                )
+            })
+            .collect();
         json!({
             "markers": markers,
+            "chains": chains,
             "btc_node": reachable(&settings.btc_node),
             "xbtc_node": reachable(&settings.xbtc_node),
             "chain_health": chain_health,
@@ -3099,6 +3183,53 @@ fn split_min_coin_sat(
     let (net_fee, _) =
         estimate_network_fee(node, &inputs, &[dest_spk.clone(), fee_spk.clone(), segwit]);
     crate::split::min_split_value_sat(fee_spk, dest_spk, net_fee)
+}
+
+/// How often the chain watcher reads both nodes, in seconds.
+const CHAIN_WATCH_SECS: u64 = 30;
+
+/// Blocks the recent block interval is averaged over: one confirmation run of a split.
+const CHAIN_INTERVAL_BLOCKS: u64 = 12;
+
+/// One chain's state for the web UI, as the watcher last read it.
+#[derive(Debug, Clone, Copy)]
+struct ChainSnapshot {
+    height: u64,
+    /// Unix time of the tip block (its header time).
+    tip_time: i64,
+    /// Average seconds between the last [`CHAIN_INTERVAL_BLOCKS`] blocks, from their header times;
+    /// `None` on a chain too short to measure.
+    interval_secs: Option<u64>,
+    /// Transactions waiting in the node's mempool.
+    mempool_txs: u64,
+}
+
+/// Read a chain's tip, recent block interval and mempool size: four light RPCs. `None` if any fails.
+fn chain_snapshot(rpc: &Client) -> Option<ChainSnapshot> {
+    let header_time = |hash: &Value| -> Option<i64> {
+        rpc.call("getblockheader", json!([hash.as_str()?])).ok()?["time"].as_i64()
+    };
+    let info = rpc.call("getblockchaininfo", json!([])).ok()?;
+    let height = info["blocks"].as_u64()?;
+    let tip_time = header_time(&info["bestblockhash"])?;
+    let interval_secs = (height >= CHAIN_INTERVAL_BLOCKS)
+        .then(|| {
+            let back = rpc
+                .call("getblockhash", json!([height - CHAIN_INTERVAL_BLOCKS]))
+                .ok()?;
+            let back_time = header_time(&back)?;
+            u64::try_from(tip_time - back_time)
+                .ok()
+                .map(|d| d / CHAIN_INTERVAL_BLOCKS)
+        })
+        .flatten();
+    let mempool_txs = rpc.call("getmempoolinfo", json!([])).ok()?["size"].as_u64()?;
+    Some(ChainSnapshot {
+        height,
+        tip_time,
+        interval_secs,
+        mempool_txs,
+    })
 }
 
 /// The hex of a base64 PSBT's unsigned transaction (what `/split/submit` matches byte-for-byte).
