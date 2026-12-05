@@ -1,0 +1,73 @@
+# 0036 Swap lock fee: estimate it, raise a stuck lock, warn before the timelock
+
+Status: design, decided 2026-12-05. Builds on [0015](0015-safe-swap-lifecycle.md) (the swap lifecycle)
+and [0017](0017-user-held-signing-psbt-handoff.md) (interactive funding). Not yet implemented.
+
+## Problem
+
+A swap's lock (funding) transaction pays a **fixed** rate: `btc_funding_fee_rate` and
+`xbtc_funding_fee_rate`, default 2 sat/vB (`0` lets the node estimate), passed to
+`walletcreatefundedpsbt` with `replaceable: true` (`ChainNode::fund`). The fixed default is deliberate: fee
+estimation can fail on a quiet BTC (Blake2b) chain. Nothing raises the fee of a lock that does not confirm.
+
+Claims and refunds already do it right: `rate_spend` takes the node's conservative 3-block estimate (15
+sat/vB when it cannot estimate), never below a floor, and only ever raises the fee of a later rebuild.
+
+On 2026-12-04 the BTC (Blake2b) chain had a 40-minute block gap and a backlog of about 1,000 transactions,
+and the blocks that came were filled from the top: block 984,747 took nothing under 1.39 sat/vB, with a
+median of 4.80. A lock at 2 sat/vB would have waited several blocks. A late lock eats into the time the
+counterparty has before the timelock, which is what keeps a swap safe.
+
+## Proposal
+
+1. **Estimate the lock rate.** `estimatesmartfee` for 3 blocks (conservative, like `rate_spend`), never
+   below the configured rate (which becomes the floor, default still 2) nor the node's `mempoolminfee`,
+   and never above a per-chain cap (default 100 sat/vB on BTC (SHA256), 50 on BTC (Blake2b)). On a chain
+   that cannot estimate, the floor is used, which is today's behaviour. `0` keeps meaning "the node's own
+   estimate, no floor".
+2. **Raise a stuck lock.** A lock not in a block after 3 blocks of its chain, or whose rate has fallen
+   under the current 2-block estimate, is replaced with a higher fee, the HTLC output unchanged (the
+   counterparty finds the lock by its script, so a new txid is fine). Per funding mode:
+   - **Hot**: the daemon bumps it itself (`bumpfee` on the funding wallet; the replacement takes the
+     extra fee from our change). The swap record follows whichever version confirms.
+   - **Cold / interactive with a wallet**: the daemon builds the replacement (`psbtbumpfee`) and parks it
+     for signing, as it parks the first funding PSBT, and the swap detail shows "Speed up: sign this".
+   - **Output-only**: the user's own wallet built the funding; the swap detail asks the user to bump it
+     there (Sparrow offers RBF on an unconfirmed transaction; other wallets may only allow CPFP).
+   Each step only ever raises the rate, and stays within the BIP125 rules.
+3. **Warn before it gets dangerous.** When a lock is still unconfirmed after a quarter of the blocks its
+   side of the swap has before the timelock, the daemon emits an event and the swap shows a warning; the
+   operator's watcher (the activity watcher) pages on the same condition.
+4. **Show the rate.** The swap detail shows each lock's rate in sat/vB and its fee in sats, next to the
+   chain's current estimate.
+5. **Claim and refund stay as they are.**
+
+## Alternatives considered
+
+- **Raise the fixed default** (say 5): overpays on most days and still strands a lock on a bad one.
+- **Estimation with no floor** (today's `0`): fails on a quiet chain, which is why the default is fixed.
+- **CPFP from the change instead of RBF**: needs a second transaction and works only where we hold the
+  change key; RBF is already enabled on every lock.
+
+## Risks
+
+- **A replacement races the original**: either may confirm; the swap must accept both. The record keeps
+  both txids until one is in a block, and the counterparty's view is by script, not txid.
+- **Interactive users who do not sign the bump**: the warning in step 3 still fires; the timelock rules of
+  0015 decide the rest exactly as for any slow lock.
+- **The cap blocks a lock in a true fee spike**: the lock waits, and the warning fires; better than paying
+  without limit on the user's behalf.
+
+## Test plan
+
+- Unit: the rate rule (estimate, floor, `mempoolminfee`, cap, no estimate), the bump trigger by blocks
+  and by estimate, the warning threshold against each side's timelock.
+- Regtest: a lock funded at a low rate while the node is given a higher minimum, not mined, bumped by the
+  hot path; the swap completes with the replacement. The interactive path: the parked bump PSBT signed by
+  the regtest wallet and accepted as a replacement.
+- The edge-case table row 11 (a slowly confirming lock) gains a two-engine test with a bump.
+
+## Decision
+
+Owner, 2026-12-05: as proposed. Caps 100 sat/vB on BTC (SHA256) and 50 on BTC (Blake2b), a bump after 3
+blocks, the warning at a quarter of the window.
