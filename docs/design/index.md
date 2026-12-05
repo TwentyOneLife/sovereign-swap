@@ -17,6 +17,12 @@ The notes below are listed in order. Each links to the full text.
   always reach claim-or-refund: maker deadline, offer teardown, replay handling.
 - [0024 - Coin-split / replay-protection service](/design/0024-coin-split-replay-protection) - separating
   a pre-fork coin so it can never be replayed between the two chains, for any signer.
+- [0033 - Split: address lookup through Electrum](/design/0033-split-address-lookup-through-electrum) -
+  finding an address's coins in seconds instead of an hour-long UTXO scan (proposed).
+- [0034 - Split: several coins in one job](/design/0034-split-several-coins-per-job) - one marker and one
+  signing round for many coins, with the source and destination pairing rule (proposed).
+- [0035 - Split: a consumed marker, and speeding up a stuck split](/design/0035-split-consumed-marker-or-cpfp) -
+  no marker change and no taint list, a user-signed replacement instead of CPFP (proposed).
 - [0026 - Offer lifecycle and maker reliability](/design/0026-offer-lifecycle-and-maker-reliability) - withdraw, maker-set expiry, and why penalizing a maker does not fit a non-custodial, no-identity system.
 
 ## Transport, client, and cryptography
@@ -59,6 +65,8 @@ The notes below are listed in order. Each links to the full text.
   payment or normal address, with daemon-side scanning.
 - [0022 - Silent-payment fee and donation collection](/design/0022-sp1-fee-collection) - adopting sp1
   for the project's own collection.
+- [0036 - Swap lock fee: estimate, bump, warn](/design/0036-swap-lock-fee-estimate-and-bump) - the lock
+  follows the node's estimate with a floor and cap, a stuck lock is raised, a late one warned (proposed).
 
 ## Pricing
 
