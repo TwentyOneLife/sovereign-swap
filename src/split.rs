@@ -78,6 +78,15 @@ pub enum SplitError {
         txid: String,
         vout: u32,
     },
+    /// An output of the separating transaction would be under the dust limit for its address type, so
+    /// the node would refuse to relay it. `min_coin_sat` is the smallest coin value that clears every
+    /// user-side output, or `None` when the output at fault is the lent marker (an operator matter).
+    BelowDust {
+        output: &'static str,
+        value_sat: u64,
+        dust_sat: u64,
+        min_coin_sat: Option<u64>,
+    },
 }
 
 impl std::fmt::Display for SplitError {
@@ -99,6 +108,27 @@ impl std::fmt::Display for SplitError {
                 f,
                 "coin {txid}:{vout} is already spent on the Blake2b chain, so there is nothing left to \
                  separate (it may have been separated already)"
+            ),
+            SplitError::BelowDust {
+                output,
+                value_sat,
+                dust_sat,
+                min_coin_sat: Some(min),
+            } => write!(
+                f,
+                "this coin is too small for the service: the smallest coin it can separate is {min} \
+                 sats ({output} would be {value_sat} sats, under the {dust_sat} sats the network \
+                 relays to that address type)"
+            ),
+            SplitError::BelowDust {
+                output,
+                value_sat,
+                dust_sat,
+                min_coin_sat: None,
+            } => write!(
+                f,
+                "{output} would be {value_sat} sats, under the {dust_sat}-sat dust limit; the \
+                 operator must refill the markers"
             ),
         }
     }
@@ -275,6 +305,36 @@ pub fn split_vsize(inputs: &[ScriptBuf], outputs: &[ScriptBuf]) -> u64 {
 /// The network fee in sats for `vsize` at `rate_sat_vb`, rounded up.
 pub fn split_network_fee(rate_sat_vb: f64, vsize: u64) -> u64 {
     (rate_sat_vb * vsize as f64).ceil() as u64
+}
+
+/// The smallest amount an output to `spk` may carry and still be relayed, by Bitcoin Core's standard
+/// dust rule (3,000 sat/kvB): 330 sats to a taproot or P2WSH address, 294 to native segwit, 540 to
+/// P2SH and 546 to legacy. A node with a higher `dustrelayfee` would refuse more; `/split/submit` turns
+/// that refusal into words.
+pub fn dust_limit_sat(spk: &bitcoin::Script) -> u64 {
+    spk.minimal_non_dust().to_sat()
+}
+
+/// The smallest separated value whose service fee output (to `fee_spk`, at [`FEE_BPS`]) and separated
+/// output (to `dest_spk`, after `network_fee_sat`) both clear dust. With a taproot fee address the fee
+/// output decides it: 0.5% reaches 330 sats at 65,801 sats (the fee rounds up).
+pub fn min_split_value_sat(
+    fee_spk: &bitcoin::Script,
+    dest_spk: &bitcoin::Script,
+    network_fee_sat: u64,
+) -> u64 {
+    let fee_dust = dust_limit_sat(fee_spk);
+    let by_fee = if fee_dust == 0 {
+        0
+    } else {
+        (fee_dust - 1) * 10_000 / FEE_BPS + 1
+    };
+    let dest_floor = dust_limit_sat(dest_spk) + network_fee_sat;
+    let mut v = by_fee.max(dest_floor);
+    while v.saturating_sub(project_fee_sat(v, FEE_BPS)) < dest_floor {
+        v += 1;
+    }
+    v
 }
 
 /// A UTXO offered as an input to a separating transaction, with its classified kind and value.
@@ -582,15 +642,47 @@ pub fn build_split_psbt(
         .filter(|i| i.input.kind == CoinKind::Blake2bCoin)
         .map(|i| i.input.value_sat)
         .sum();
+    // Every output must clear dust, or the node refuses the transaction only after the user has
+    // signed it on their device (2026-12-04, `dust-nonanchor`). Refuse here, before anything is signed.
+    let min_coin_sat = min_split_value_sat(
+        &fee_addr.script_pubkey(),
+        &dest.script_pubkey(),
+        network_fee_sat,
+    );
     let dest_value = plan
         .sha_value_sat
-        .checked_sub(plan.fee_sat)
-        .and_then(|v| v.checked_sub(network_fee_sat))
-        .ok_or_else(|| {
-            SplitError::Malformed(
-                "the project fee and network fee exceed the separated value".to_owned(),
-            )
-        })?;
+        .saturating_sub(plan.fee_sat)
+        .saturating_sub(network_fee_sat);
+    for (output, value_sat, spk, min) in [
+        (
+            "your separated output",
+            dest_value,
+            dest.script_pubkey(),
+            Some(min_coin_sat),
+        ),
+        (
+            "the service fee output",
+            plan.fee_sat,
+            fee_addr.script_pubkey(),
+            Some(min_coin_sat),
+        ),
+        (
+            "the recovered marker",
+            marker_sum,
+            marker_change.script_pubkey(),
+            None,
+        ),
+    ] {
+        let dust_sat = dust_limit_sat(&spk);
+        if value_sat < dust_sat {
+            return Err(SplitError::BelowDust {
+                output,
+                value_sat,
+                dust_sat,
+                min_coin_sat: min,
+            });
+        }
+    }
     let input = inputs
         .iter()
         .map(|i| {
@@ -1386,6 +1478,85 @@ mod tests {
     fn build_refuses_without_a_marker() {
         let inputs = [prepared(1, CoinKind::ShaCoin, 1_000_000)];
         assert!(build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).is_err());
+    }
+
+    #[test]
+    fn dust_limits_follow_the_standard_relay_rule() {
+        use bitcoin::hashes::Hash as _;
+        let p2tr = {
+            let mut v = vec![0x51u8, 0x20];
+            v.extend_from_slice(&[0xabu8; 32]);
+            ScriptBuf::from(v)
+        };
+        let p2pkh = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array([9u8; 20]));
+        assert_eq!(dust_limit_sat(&p2tr), 330);
+        assert_eq!(dust_limit_sat(&spk(1)), 294); // P2WPKH
+        assert_eq!(dust_limit_sat(&p2pkh), 546);
+    }
+
+    #[test]
+    fn min_split_value_is_where_the_fee_output_clears_dust() {
+        let p2tr = {
+            let mut v = vec![0x51u8, 0x20];
+            v.extend_from_slice(&[0xabu8; 32]);
+            ScriptBuf::from(v)
+        };
+        // Taproot fee address: 0.5% rounds up to 330 at 65,801 sats and is 329 at 65,800.
+        let min = min_split_value_sat(&p2tr, &spk(3), 500);
+        assert_eq!(min, 65_801);
+        assert_eq!(project_fee_sat(min, FEE_BPS), 330);
+        assert_eq!(project_fee_sat(min - 1, FEE_BPS), 329);
+        // Native segwit fee address: 294 sats at 58,601.
+        assert_eq!(min_split_value_sat(&spk(4), &spk(3), 500), 58_601);
+        // A network fee larger than that moves the floor to the separated output instead.
+        let min = min_split_value_sat(&spk(4), &spk(3), 100_000);
+        assert!(min - project_fee_sat(min, FEE_BPS) - 100_000 >= 294);
+        assert!((min - 1) - project_fee_sat(min - 1, FEE_BPS) - 100_000 < 294);
+    }
+
+    #[test]
+    fn build_refuses_a_coin_whose_fee_output_is_dust() {
+        // The test day's case: a 39,000-sat coin pays a 195-sat fee, under 294. Refused at Build, with
+        // the minimum coin in the error, before the user signs anything.
+        let inputs = [
+            prepared(1, CoinKind::ShaCoin, 39_000),
+            prepared(2, CoinKind::Blake2bCoin, 10_000),
+        ];
+        let err = build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).unwrap_err();
+        assert!(matches!(
+            err,
+            SplitError::BelowDust {
+                value_sat: 195,
+                dust_sat: 294,
+                min_coin_sat: Some(58_601),
+                ..
+            }
+        ));
+        assert!(err
+            .to_string()
+            .contains("smallest coin it can separate is 58601 sats"));
+        // At the minimum it builds.
+        let inputs = [
+            prepared(1, CoinKind::ShaCoin, 58_601),
+            prepared(2, CoinKind::Blake2bCoin, 10_000),
+        ];
+        build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).unwrap();
+    }
+
+    #[test]
+    fn build_refuses_a_dust_marker() {
+        let inputs = [
+            prepared(1, CoinKind::ShaCoin, 1_000_000),
+            prepared(2, CoinKind::Blake2bCoin, 200),
+        ];
+        let err = build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).unwrap_err();
+        assert!(matches!(
+            err,
+            SplitError::BelowDust {
+                min_coin_sat: None,
+                ..
+            }
+        ));
     }
 
     #[test]
