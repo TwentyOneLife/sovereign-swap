@@ -1583,7 +1583,63 @@ function loadSplit() {
     $("#sp-build-why").textContent = splitJob.coin && none ? markerWords(m) : "";
     $("#sp-submit").disabled = !splitJob.job_id || fieldOk["sp-signed"] !== true;
   };
-  splitGate = gate;
+  // Chain status: both chains' last block and backlog, the marker supply, and a plain explanation when
+  // BTC (Blake2b) has gone quiet (2026-12-04: forty minutes without a block looked like a broken
+  // service). From /status, which the daemon fills from its own chain watcher.
+  const ago = (secs) => {
+    const m = Math.round(secs / 60);
+    return m < 1 ? "under a minute ago" : m < 120 ? m + " min ago" : Math.round(m / 60) + " h ago";
+  };
+  const QUIET_SECS = 1800;
+  const renderChains = () => {
+    const c = (statusData && statusData.chains) || {};
+    const line = (key, name) => {
+      const x = c[key];
+      if (!x) return name + ": the node cannot be read right now.";
+      return name + ": block " + x.height.toLocaleString("en-US") + ", last block " + ago(x.tip_age_secs) +
+        ", " + x.mempool_txs + " transaction" + (x.mempool_txs === 1 ? "" : "s") + " waiting.";
+    };
+    $("#sp-chain-xbtc").textContent = line("xbtc", "BTC (Blake2b)");
+    $("#sp-chain-btc").textContent = line("btc", "BTC (SHA256)");
+    const m = statusData && statusData.markers;
+    $("#sp-chain-markers").textContent = m
+      ? "Markers free: " + m.available + (m.reserved ? ", in use by splits in progress: " + m.reserved : "") + "."
+      : "";
+    const quiet = [["xbtc", "BTC (Blake2b)"], ["btc", "BTC (SHA256)"]]
+      .filter(([k]) => c[k] && c[k].tip_age_secs > QUIET_SECS)
+      .map(([k, name]) =>
+        "The " + name + " chain has not found a block for " + Math.round(c[k].tip_age_secs / 60) +
+        " minutes. Confirmations" + (k === "xbtc" ? " and new markers" : "") +
+        " wait for the next block; your coins are safe.");
+    $("#sp-chain-warn").textContent = quiet.join(" ");
+    $("#sp-chain-warn").classList.toggle("hidden", quiet.length === 0);
+  };
+
+  // A sent split: its confirmations update with each new BTC (Blake2b) block, with a rough time to
+  // the 12 that make it final, from the chain's recent block interval.
+  let seenHeight = null;
+  const followSplit = async () => {
+    const x = statusData && statusData.chains && statusData.chains.xbtc;
+    if (!x || x.height === seenHeight) return;
+    seenHeight = x.height;
+    if (!splitJob.txid || splitJob.final) return;
+    try {
+      const r = await api("POST", "/split/verify", { txid: splitJob.txid });
+      showVerify(r, x.interval_secs);
+    } catch (e) { /* the Verify button still works */ }
+  };
+  const showVerify = (r, interval) => {
+    if (r.final) splitJob.final = true;
+    const left = r.min_confirmations - r.confirmations;
+    const eta = interval && left > 0 ? ", about " + Math.max(1, Math.round((left * interval) / 60)) + " min to go at the recent pace" : "";
+    $("#sp-step3").textContent = r.final
+      ? "✓ FINAL: replay not possible. Your BTC (SHA256) coin is now safe to spend."
+      : r.separated
+        ? r.confirmations + "/" + r.min_confirmations + " BTC (Blake2b) confirmations" + eta + "."
+        : "Not separated yet. Check the transaction confirmed on BTC (Blake2b).";
+  };
+
+  splitGate = () => { gate(); renderChains(); followSplit(); };
   // Any change to the inputs clears a prior coin selection.
   const reset = () => { splitJob.coin = null; coinsBox.innerHTML = ""; step1.textContent = ""; gate(); };
   ["#sp-addr", "#sp-coin"].forEach((s) => $(s).addEventListener("input", reset));
@@ -1705,6 +1761,7 @@ function loadSplit() {
         step1.textContent = "✓ Built (hot funding-wallet coin). " + cost + " Co-signing and broadcasting…";
         const s = await api("POST", "/split/submit", { job_id: r.job_id, psbt: r.psbt });
         splitJob.txid = s.txid;
+        splitJob.final = false;
         splitJob.job_id = null;
         sessionStorage.removeItem("splitJob");
         clearAfterJob();
@@ -1746,6 +1803,7 @@ function loadSplit() {
     try {
       const r = await api("POST", "/split/submit", { job_id: splitJob.job_id, psbt });
       splitJob.txid = r.txid;
+      splitJob.final = false;
       splitJob.job_id = null;
       sessionStorage.removeItem("splitJob");
       clearAfterJob();
@@ -1755,6 +1813,7 @@ function loadSplit() {
     } catch (e) { $("#sp-step2").textContent = "✗ " + splitErr(e); }
   });
   gate();
+  renderChains();
 
   $("#sp-cancel").addEventListener("click", async () => {
     if (!splitJob.job_id) return;
@@ -1775,11 +1834,8 @@ function loadSplit() {
     $("#sp-step3").textContent = "Verifying on the BTC (SHA256) node…";
     try {
       const r = await api("POST", "/split/verify", { txid: splitJob.txid });
-      $("#sp-step3").textContent = r.final
-        ? "✓ FINAL: replay not possible. Your BTC (SHA256) coin is now safe to spend."
-        : r.separated
-          ? "Separated, but only " + r.confirmations + "/" + r.min_confirmations + " BTC (Blake2b) confirmations, wait a little longer."
-          : "Not separated yet. Check the transaction confirmed on BTC (Blake2b).";
+      const x = statusData && statusData.chains && statusData.chains.xbtc;
+      showVerify(r, x && x.interval_secs);
     } catch (e) { $("#sp-step3").textContent = "✗ " + splitErr(e); }
   });
 }

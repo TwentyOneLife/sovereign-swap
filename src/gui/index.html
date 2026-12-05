@@ -99,6 +99,13 @@
       Fee 0.5% of the coin, taken in BTC (Blake2b).
       <a href="https://twentyonelife.github.io/sovereign-swap/guides/protect-your-coins" target="_blank" rel="noopener noreferrer">Learn how it works</a>.</p>
     </div>
+    <div class="card" id="sp-chains">
+      <h2>Chain status</h2>
+      <p class="muted" id="sp-chain-xbtc">BTC (Blake2b): waiting for the node…</p>
+      <p class="muted" id="sp-chain-btc">BTC (SHA256): waiting for the node…</p>
+      <p class="muted" id="sp-chain-markers"></p>
+      <div class="warn hidden" id="sp-chain-warn"></div>
+    </div>
     <div class="card">
       <h2>1. Your coin, and where to send it</h2>
       <label title="Your BTC (SHA256) address that holds the pre-fork coin, from Sparrow. We look up the coins at this address for you, so you do not have to find a transaction id. Paste a receive address from Sparrow.">
