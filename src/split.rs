@@ -308,16 +308,16 @@ pub fn split_network_fee(rate_sat_vb: f64, vsize: u64) -> u64 {
 }
 
 /// The smallest amount an output to `spk` may carry and still be relayed, by Bitcoin Core's standard
-/// dust rule (3,000 sat/kvB): 294 sats to native segwit, 546 to legacy, worked out from the script so
-/// any address type a user names is covered. A node with a higher `dustrelayfee` would refuse more; `/split/submit` turns
+/// dust rule (3,000 sat/kvB): 330 sats to a taproot or P2WSH address, 294 to native segwit, 540 to
+/// P2SH and 546 to legacy. A node with a higher `dustrelayfee` would refuse more; `/split/submit` turns
 /// that refusal into words.
 pub fn dust_limit_sat(spk: &bitcoin::Script) -> u64 {
     spk.minimal_non_dust().to_sat()
 }
 
 /// The smallest separated value whose service fee output (to `fee_spk`, at [`FEE_BPS`]) and separated
-/// output (to `dest_spk`, after `network_fee_sat`) both clear dust. With a native segwit fee address the
-/// fee output decides it: 0.5% reaches 294 sats at 58,601 sats (the fee rounds up).
+/// output (to `dest_spk`, after `network_fee_sat`) both clear dust. With a taproot fee address the fee
+/// output decides it: 0.5% reaches 330 sats at 65,801 sats (the fee rounds up).
 pub fn min_split_value_sat(
     fee_spk: &bitcoin::Script,
     dest_spk: &bitcoin::Script,
