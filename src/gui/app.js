@@ -1389,7 +1389,7 @@ async function fillSwapDetail(id, box) {
 // Refresh the open swap's detail each tick: confirmations and the refund countdown change per block
 // without a phase change, so the event stream alone would not catch them.
 setInterval(() => {
-  if (!$("#swaps").classList.contains("active")) return;
+  if (tabHidden() || !$("#swaps").classList.contains("active")) return;
   const st = $("#swaps-table")._v;
   if (st && st.open) {
     const box = $("#swaps-table").querySelector(".detail-box");
@@ -1398,9 +1398,29 @@ setInterval(() => {
 }, 30000);
 
 // --- live updates (fetch stream keeps auth in the header) ---
+// A tab out of view does no work: no event stream, no polling. Several open tabs (seven during the
+// end-user test of 2026-12-04) each held a stream and polled every 15 s, and the app hung. When the
+// tab is shown again it reconnects and refreshes once.
+const tabHidden = () => document.visibilityState === "hidden";
+let eventsAbort = null; // the open stream's AbortController, null when no stream runs
+document.addEventListener("visibilitychange", () => {
+  if (tabHidden()) {
+    if (eventsAbort) eventsAbort.abort();
+    eventsAbort = null; // free at once, so a quick return to the tab opens a new stream
+    return;
+  }
+  loadStatus();
+  loadReference();
+  refresh($(".view.active").id);
+  subscribe();
+});
+
 async function subscribe() {
+  if (eventsAbort || tabHidden()) return; // one stream per tab, none while hidden
+  const ctl = new AbortController();
+  eventsAbort = ctl;
   try {
-    const r = await fetch("/events", { headers: { Authorization: "Bearer " + TOKEN } });
+    const r = await fetch("/events", { headers: { Authorization: "Bearer " + TOKEN }, signal: ctl.signal });
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
@@ -1416,9 +1436,10 @@ async function subscribe() {
       }
     }
   } catch (e) {
-    /* reconnect below */
+    /* reconnect below, unless the tab was hidden (aborted on purpose) */
   }
-  setTimeout(subscribe, 3000);
+  if (eventsAbort === ctl) eventsAbort = null;
+  if (!ctl.signal.aborted) setTimeout(subscribe, 3000);
 }
 function onEvent() {
   const active = $(".view.active").id;
@@ -1767,7 +1788,15 @@ loadStatus();
 loadReference();
 loadMarket();
 subscribe();
+// Every 15 s while something is under way (an active swap, or a split job built or broadcast in this
+// tab), else every 60 s: the event stream already brings each change.
+let statusTick = 0;
 setInterval(() => {
+  if (tabHidden()) return;
+  const busy =
+    (statusData && statusData.active_swaps) ||
+    (typeof splitJob !== "undefined" && splitJob && (splitJob.job_id || splitJob.txid));
+  if (!busy && statusTick++ % 4 !== 0) return;
   loadStatus();
   loadReference();
 }, 15000);
