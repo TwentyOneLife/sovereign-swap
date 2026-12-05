@@ -70,6 +70,11 @@ broadcast (a node with a stricter policy) is reported in words, not as the node'
   itself held in the service's own hot funding wallet (the user has no key for it), the service signs that
   input too in the same co-sign (#314); the safety invariants below keep that case replay-safe and
   drain-safe.
+- `POST /split/check-address` and `POST /split/markers` serve the web UI before anything is built: the
+  first says whether an address is usable (checksum, network, and as destination not the service's own
+  fee address), so a field turns green or red as it is typed; the second scans the funding wallet into
+  the marker pool and returns `{available, reserved, tainted}`, so Build is off, with the reason in
+  words, when no marker is free.
 - `POST /split/verify` — once the move is 12 confirmations deep on Blake2b, confirm its inputs do not all
   exist on the SHA256 chain, i.e. it can never be replayed.
 

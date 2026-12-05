@@ -204,6 +204,34 @@ fn split_build_sign_submit_through_the_daemon() {
     assert!(c["min_value_sat"].as_u64().unwrap() >= 58_601, "{body}");
     assert_eq!(c["too_small"], json!(false), "{body}");
 
+    // 0b2) The Split tab's field check: a valid address passes, a typo or the service's own fee address
+    // as the destination is refused with a reason.
+    let check = |address: &str, role: &str| -> Value {
+        let (code, body) = request(
+            &addr,
+            "POST",
+            "/split/check-address",
+            &token,
+            &format!(r#"{{"address":"{address}","role":"{role}"}}"#),
+        );
+        assert_eq!(code, 200, "check-address failed: {body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    assert_eq!(check(&dest, "dest")["valid"], json!(true));
+    let last = if dest.ends_with('q') { 'p' } else { 'q' };
+    let typo = format!("{}{last}", &dest[..dest.len() - 1]);
+    let r = check(&typo, "dest");
+    assert_eq!(r["valid"], json!(false), "{r}");
+    let r = check(&fee_addr, "dest");
+    assert_eq!(r["valid"], json!(false), "{r}");
+    assert!(r["reason"].as_str().unwrap().contains("fee address"), "{r}");
+    assert_eq!(check(&fee_addr, "source")["valid"], json!(true));
+    // The marker scan returns the pool's counts.
+    let (code, body) = request(&addr, "POST", "/split/markers", &token, "");
+    assert_eq!(code, 200, "markers failed: {body}");
+    let m: Value = serde_json::from_str(&body).unwrap();
+    assert!(m["available"].as_u64().unwrap() >= 1, "{m}");
+
     // 0c) An unsent build does not hold its marker for the full hour (2026-12-04 end-user test): a new
     // build from the same session replaces it, and Cancel frees it at once. /status shows the counts.
     let markers = |addr: &str, token: &str| -> Value {
