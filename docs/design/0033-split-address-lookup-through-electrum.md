@@ -98,3 +98,7 @@ main path.
   headless browser run against a mock checked the instant answer, the 20-address cap, and the
   fallback's progress and Cancel.
 - **Not done here:** the live timing against the operator's Shulcrum. It needs a package release.
+- **Turning it on is a setting, and the setting does two things.** The lookup uses `xbtc_electrum`, the
+  same setting that moves the swap engine's BTC (Blake2b) chain reads and broadcasts to that server
+  (design 0016). So an operator who sets it for the split lookup also changes the swap path. If the
+  two should be separate, a split-only endpoint setting is a small follow-up; owner's call.
