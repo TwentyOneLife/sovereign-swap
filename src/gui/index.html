@@ -107,28 +107,31 @@
       <div class="warn hidden" id="sp-chain-warn"></div>
     </div>
     <div class="card">
-      <h2>1. Your coin, and where to send it</h2>
-      <label title="Your BTC (SHA256) address that holds the pre-fork coin, from Sparrow. We look up the coins at this address for you, so you do not have to find a transaction id. Paste a receive address from Sparrow.">
-        Your BTC (SHA256) address to protect, from Sparrow
-        <input id="sp-addr" autocomplete="off" spellcheck="false" placeholder="a BTC (SHA256) address you control"
-          title="We scan this address for its coins. A receive address from Sparrow.">
+      <h2>1. Your coins, and where to send them</h2>
+      <label title="Your BTC (SHA256) address that holds the pre-fork coin, from Sparrow. We look up the coins at this address for you, so you do not have to find a transaction id. Paste a receive address from Sparrow. Several addresses: one per line, or separated by commas.">
+        Your BTC (SHA256) address to protect, from Sparrow <span class="muted">(one or more)</span>
+        <textarea id="sp-addr" rows="2" autocomplete="off" spellcheck="false" placeholder="a BTC (SHA256) address you control; several: one per line"
+          title="We scan each address for its coins. Receive addresses from Sparrow, one per line or separated by commas."></textarea>
       </label>
       <details id="sp-adv">
         <summary class="muted" style="cursor:pointer">Advanced: use one specific coin instead of an address</summary>
         <label title="A specific coin as txid:vout. In Sparrow, UTXOs tab, right-click the coin and choose Copy, Transaction Output: that copies both parts. A transaction id alone is not a coin, and its output number is not always 0.">
-          Specific coin (transaction id and output number)
-          <input id="sp-coin" placeholder="e.g. 9f86d0b0ff...:12" autocomplete="off" spellcheck="false"
-            title="Sparrow UTXOs tab: right-click the coin, Copy, Transaction Output. It must end in :number.">
+          Specific coin (transaction id and output number) <span class="muted">(one or more)</span>
+          <textarea id="sp-coin" rows="2" placeholder="e.g. 9f86d0b0ff...:12; several: one per line" autocomplete="off" spellcheck="false"
+            title="Sparrow UTXOs tab: right-click the coin, Copy, Transaction Output. It must end in :number. Several coins: one per line, or separated by commas."></textarea>
         </label>
       </details>
       <label title="A fresh receive address from a BTC (Blake2b) wallet you control, for example Shrike. The separated coin lands here. Leave it blank for a coin held in the swap's own funding wallet: the swap returns the value to that wallet itself.">
         Your BTC (Blake2b) destination address <span class="muted">(leave blank for a coin in the swap's own funding wallet)</span>
-        <input id="sp-dest" autocomplete="off" spellcheck="false" placeholder="a BTC (Blake2b) address you control"
-          title="A fresh receive address from a BTC (Blake2b) wallet you control, for example Shrike; the separated coin lands here. Blank is fine for a swap funding-wallet coin.">
+        <textarea id="sp-dest" rows="2" autocomplete="off" spellcheck="false" placeholder="a BTC (Blake2b) address you control; several: one per line"
+          title="A fresh receive address from a BTC (Blake2b) wallet you control, for example Shrike; the separated coins land here. One destination takes everything; one per source pairs them in order. Blank is fine for a swap funding-wallet coin."></textarea>
       </label>
       <p class="muted">You only need one new address, the BTC (Blake2b) destination. Your BTC (SHA256)
-      coin is not moved; it stays put and is safe to spend afterwards.
+      coins are not moved; they stay put and are safe to spend afterwards. Several sources (addresses
+      first, then specific coins, in the order you list them) go either all to one destination, or each
+      to its own destination in the same order; up to 20 coins in one job.
       <a href="https://twentyonelife.github.io/sovereign-swap/guides/protect-your-coins" target="_blank" rel="noopener noreferrer">How replay protection works</a>.</p>
+      <div class="warn hidden" id="sp-link"></div>
       <div class="row">
         <button id="sp-classify" class="ghost" disabled title="Look up the coins at your address (or check the specific coin). Run this first.">1. Find coins to protect</button>
         <button id="sp-build" class="primary" disabled title="Enabled after a pre-fork coin is selected.">2. Build the split</button>
