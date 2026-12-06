@@ -1197,7 +1197,7 @@ impl Daemon {
                         &client,
                         std::slice::from_ref(&p.script_pubkey),
                         &f,
-                        &p.script_pubkey,
+                        std::slice::from_ref(&p.script_pubkey),
                     )
                 });
                 (
@@ -1634,21 +1634,61 @@ impl Daemon {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "body must be JSON"}));
         };
-        // Optional: required only for a user-held coin. For a hot funding-wallet coin the daemon picks
+        // Design 0034: `groups`, a list of {coins, dest}, sends each group's coins to its destination
+        // in one transaction. The single form, `sha_coins` + `dest`, is one group. A destination is
+        // optional: required only for user-held coins. For hot funding-wallet coins the daemon picks
         // the destination itself (below, #314), so the caller need not, and must not, name one.
-        let dest_req = req["dest"].as_str().map(str::to_owned);
-        let coins: Vec<(String, u32)> = req["sha_coins"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|c| {
-                        Some((c["txid"].as_str()?.to_owned(), c["vout"].as_u64()? as u32))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if coins.is_empty() {
+        let parse_coins = |v: &Value| -> Vec<(String, u32)> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| {
+                            Some((c["txid"].as_str()?.to_owned(), c["vout"].as_u64()? as u32))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // (coins, destination) per group.
+        type Group = (Vec<(String, u32)>, Option<String>);
+        let groups: Vec<Group> = match req["groups"].as_array() {
+            Some(gs) => gs
+                .iter()
+                .map(|g| {
+                    (
+                        parse_coins(&g["coins"]),
+                        g["dest"].as_str().map(str::to_owned),
+                    )
+                })
+                .collect(),
+            None => vec![(
+                parse_coins(&req["sha_coins"]),
+                req["dest"].as_str().map(str::to_owned),
+            )],
+        };
+        if groups.iter().all(|g| g.0.is_empty()) {
             return (422, json!({"error": "sha_coins required"}));
+        }
+        if groups.iter().any(|g| g.0.is_empty()) {
+            return (
+                422,
+                json!({"error": "every destination needs at least one coin"}),
+            );
+        }
+        let coins: Vec<(String, u32)> = groups.iter().flat_map(|g| g.0.clone()).collect();
+        if coins.len() > crate::split::MAX_SPLIT_COINS {
+            let e = crate::split::SplitError::TooManyCoins {
+                count: coins.len(),
+                max: crate::split::MAX_SPLIT_COINS,
+            };
+            return (422, json!({"error": e.to_string()}));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some((t, v)) = coins.iter().find(|c| !seen.insert((*c).clone())) {
+            return (
+                422,
+                json!({"error": format!("coin {t}:{v} is listed twice")}),
+            );
         }
         let (
             xn,
@@ -1780,59 +1820,98 @@ impl Daemon {
         // separated value must return to the funding wallet anyway (that is what lets the funding view's
         // safe balance cover the leg), so the daemon picks a fresh funding-wallet address and ignores any
         // caller-supplied `dest`. A user-held coin keeps naming its own destination.
-        let (dest, dest_str) = if !daemon_owned.is_empty() {
-            let picked = wallet
-                .call("getnewaddress", json!(["", "bech32"]))
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned));
-            match picked.as_deref().and_then(parse_addr) {
-                Some(d) => (d, picked.unwrap()),
-                None => {
-                    return (
-                        502,
-                        json!({"error": "could not get a funding-wallet destination for the split"}),
-                    )
+        // One destination per group (design 0034); a hot job gets a fresh funding-wallet address each.
+        let mut dests: Vec<(bitcoin::Address, String)> = Vec::new();
+        for (_, dest_req) in &groups {
+            let picked = if !daemon_owned.is_empty() {
+                let picked = wallet
+                    .call("getnewaddress", json!(["", "bech32"]))
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                match picked.as_deref().and_then(parse_addr) {
+                    Some(d) => (d, picked.unwrap()),
+                    None => {
+                        return (
+                            502,
+                            json!({"error": "could not get a funding-wallet destination for the split"}),
+                        )
+                    }
                 }
-            }
-        } else {
-            let Some(dest_str) = dest_req else {
-                return (422, json!({"error": "dest required"}));
+            } else {
+                let Some(dest_str) = dest_req.clone() else {
+                    return (422, json!({"error": "dest required"}));
+                };
+                let Some(dest) = parse_addr(&dest_str) else {
+                    return (
+                        422,
+                        json!({"error": format!("dest {dest_str} is not a valid address for this chain")}),
+                    );
+                };
+                (dest, dest_str)
             };
-            let Some(dest) = parse_addr(&dest_str) else {
-                return (
-                    422,
-                    json!({"error": "dest is not a valid address for this chain"}),
-                );
-            };
-            (dest, dest_str)
-        };
+            dests.push(picked);
+        }
 
         // Check the user's coins before a marker is reserved: a coin that is spent, or a vout that does
         // not exist, must not hold a marker for an hour, nor be hidden behind "no lendable marker".
         let mut user_inputs = Vec::new();
-        for (txid, vout) in &coins {
-            match crate::split::prepare_input(&xbtc, fork_height, txid, *vout) {
-                Ok(p) => user_inputs.push(p),
-                Err(e) => return (422, json!({"error": format!("input {txid}:{vout}: {e}")})),
+        let mut split_dests = Vec::new();
+        for ((group, _), (dest, _)) in groups.iter().zip(&dests) {
+            let mut sha_value_sat = 0;
+            for (txid, vout) in group {
+                match crate::split::prepare_input(&xbtc, fork_height, txid, *vout) {
+                    Ok(p) => {
+                        sha_value_sat += p.input.value_sat;
+                        user_inputs.push(p);
+                    }
+                    Err(e) => return (422, json!({"error": format!("input {txid}:{vout}: {e}")})),
+                }
             }
+            split_dests.push(crate::split::SplitDest {
+                address: dest.clone(),
+                sha_value_sat,
+            });
         }
+        let dest_spks: Vec<_> = dests.iter().map(|(d, _)| d.script_pubkey()).collect();
         // A coin too small to clear dust is refused here too, before a marker is held for it.
         let user_total: u64 = user_inputs.iter().map(|p| p.input.value_sat).sum();
         let user_spks: Vec<_> = user_inputs
             .iter()
             .map(|p| p.script_pubkey.clone())
             .collect();
-        let min_coin = split_min_coin_sat(
-            &wallet,
-            &user_spks,
-            &fee_addr.script_pubkey(),
-            &dest.script_pubkey(),
-        );
-        if user_total < min_coin {
+        let min_coin =
+            split_min_coin_sat(&wallet, &user_spks, &fee_addr.script_pubkey(), &dest_spks);
+        if dests.len() == 1 && user_total < min_coin {
             return (
                 422,
                 json!({"error": format!("this coin is too small for the service: the smallest coin it can separate is {min_coin} sats, this one is {user_total}"), "min_value_sat": min_coin}),
             );
+        }
+        if dests.len() > 1 {
+            // Several destinations: each separated output must clear dust after its share of the
+            // fees, counted as if the user paid the whole network fee (the marker usually does).
+            let (net_fee, _) = split_fee_with_a_segwit_marker(
+                &wallet,
+                &user_spks,
+                &fee_addr.script_pubkey(),
+                &dest_spks,
+            );
+            let fee_sat = crate::split::project_fee_sat(user_total, crate::split::FEE_BPS);
+            let fee_dust = crate::split::dust_limit_sat(&fee_addr.script_pubkey());
+            if fee_sat < fee_dust {
+                return (
+                    422,
+                    json!({"error": format!("these coins are too small for the service together: the service fee would be {fee_sat} sats, under the {fee_dust}-sat dust limit")}),
+                );
+            }
+            let named: Vec<_> = split_dests
+                .iter()
+                .zip(&dests)
+                .map(|(d, (a, s))| (s.clone(), a.script_pubkey(), d.sha_value_sat))
+                .collect();
+            if let Err(e) = crate::split::split_outputs(&named, fee_sat, net_fee) {
+                return (422, json!({"error": e.to_string()}));
+            }
         }
 
         // One open job per browser session: a new build first ends the session's previous job (sent as
@@ -1891,22 +1970,30 @@ impl Daemon {
         let marker_fee_sat = marker_input.input.value_sat;
 
         // Build. On any failure, release the reservation.
-        // psbt, project fee, unsigned tx hex, protected value, network fee, network fee rate
-        type Built = (String, u64, String, u64, u64, f64);
+        // psbt, project fee, unsigned tx hex, protected value, network fee, network fee rate,
+        // per-destination outputs
+        type Built = (
+            String,
+            u64,
+            String,
+            u64,
+            u64,
+            f64,
+            Vec<crate::split::SplitOutput>,
+        );
         let build = (|| -> Result<Built, (u16, Value)> {
             let mut prepared = user_inputs;
             prepared.push(marker_input);
             // Two outputs, no marker change (design 0035): the marker is consumed into the network
             // fee, and the user pays only what it does not cover.
             let input_scripts: Vec<_> = prepared.iter().map(|p| p.script_pubkey.clone()).collect();
-            let (needed_fee, rate) = estimate_network_fee(
-                &wallet,
-                &input_scripts,
-                &[dest.script_pubkey(), fee_addr.script_pubkey()],
-            );
+            let mut output_spks = dest_spks.clone();
+            output_spks.push(fee_addr.script_pubkey());
+            let (needed_fee, rate) = estimate_network_fee(&wallet, &input_scripts, &output_spks);
             let net_fee = crate::split::user_network_fee_sat(needed_fee, marker_fee_sat);
-            let psbt = crate::split::build_split_psbt(&prepared, &dest, &fee_addr, needed_fee)
-                .map_err(|e| (422, json!({"error": format!("{e}")})))?;
+            let psbt =
+                crate::split::build_split_psbt_to(&prepared, &split_dests, &fee_addr, needed_fee)
+                    .map_err(|e| (422, json!({"error": format!("{e}")})))?;
             // #310: the PSBT is built directly, so its inputs carry no BIP32 derivation. A watch-only
             // (cold) funding wallet is signed by the USER's own wallet or an air-gapped device (Sparrow,
             // SeedSigner), which finds keys by derivation path, so add the derivations the funding wallet
@@ -1929,17 +2016,42 @@ impl Daemon {
                 .map(|p| p.input.value_sat)
                 .sum();
             let fee_sat = crate::split::project_fee_sat(protected_sat, crate::split::FEE_BPS);
-            Ok((psbt, fee_sat, unsigned_hex, protected_sat, net_fee, rate))
+            // The same shares the builder used, for the web app to show per destination.
+            let outputs = crate::split::split_outputs(
+                &split_dests
+                    .iter()
+                    .map(|d| {
+                        (
+                            d.address.to_string(),
+                            d.address.script_pubkey(),
+                            d.sha_value_sat,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                fee_sat,
+                net_fee,
+            )
+            .map_err(|e| (422, json!({"error": format!("{e}")})))?;
+            Ok((
+                psbt,
+                fee_sat,
+                unsigned_hex,
+                protected_sat,
+                net_fee,
+                rate,
+                outputs,
+            ))
         })();
-        let (psbt, fee_sat, unsigned_hex, protected_sat, network_fee_sat, fee_rate) = match build {
-            Ok(v) => v,
-            Err(err) => {
-                let mut st = self.split.lock().unwrap();
-                st.pool.release(&job_id);
-                let _ = st.save(&self.data_dir.join("split.json"));
-                return err;
-            }
-        };
+        let (psbt, fee_sat, unsigned_hex, protected_sat, network_fee_sat, fee_rate, outputs) =
+            match build {
+                Ok(v) => v,
+                Err(err) => {
+                    let mut st = self.split.lock().unwrap();
+                    st.pool.release(&job_id);
+                    let _ = st.save(&self.data_dir.join("split.json"));
+                    return err;
+                }
+            };
         {
             let mut st = self.split.lock().unwrap();
             st.set_job(&job_id, unsigned_hex);
@@ -1950,7 +2062,12 @@ impl Daemon {
                     protected_sat,
                     fee_sat,
                     inputs: coins.iter().map(|(t, v)| format!("{t}:{v}")).collect(),
-                    dest: dest_str.to_owned(),
+                    // Several destinations (design 0034) are listed in order, comma separated.
+                    dest: dests
+                        .iter()
+                        .map(|(_, s)| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
                 },
             );
             // #314: persist which inputs the daemon will sign, so submit treats exactly this set (plus the
@@ -1982,6 +2099,18 @@ impl Daemon {
                 "marker_fee_sat": marker_fee_sat,
                 "fee_rate_sat_vb": fee_rate,
                 "marker": {"txid": marker_out.0, "vout": marker_out.1},
+                // Design 0034: what each destination receives and the fee shares taken from it, in the
+                // order of the request's groups.
+                "outputs": dests
+                    .iter()
+                    .zip(&outputs)
+                    .map(|((_, s), o)| json!({
+                        "dest": s,
+                        "value_sat": o.value_sat,
+                        "fee_share_sat": o.fee_share_sat,
+                        "network_fee_share_sat": o.network_fee_share_sat,
+                    }))
+                    .collect::<Vec<_>>(),
                 // #314: true when the daemon signs the coin inputs itself (a hot funding-wallet coin), so
                 // the GUI skips the "sign in your wallet" step and posts straight to /split/submit.
                 "daemon_signed": !daemon_owned.is_empty(),
@@ -3172,14 +3301,28 @@ fn split_min_coin_sat(
     node: &Client,
     user_inputs: &[bitcoin::ScriptBuf],
     fee_spk: &bitcoin::ScriptBuf,
-    dest_spk: &bitcoin::ScriptBuf,
+    dest_spks: &[bitcoin::ScriptBuf],
 ) -> u64 {
+    let (net_fee, _) = split_fee_with_a_segwit_marker(node, user_inputs, fee_spk, dest_spks);
+    crate::split::min_split_value_sat(fee_spk, &dest_spks[0], net_fee)
+}
+
+/// The network fee of a split with these user inputs, a native segwit marker, these destinations and
+/// the fee output: the estimate before a marker is chosen. Returns (fee sats, rate sat/vB).
+fn split_fee_with_a_segwit_marker(
+    node: &Client,
+    user_inputs: &[bitcoin::ScriptBuf],
+    fee_spk: &bitcoin::ScriptBuf,
+    dest_spks: &[bitcoin::ScriptBuf],
+) -> (u64, f64) {
     use bitcoin::hashes::Hash as _;
-    let segwit = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
     let mut inputs = user_inputs.to_vec();
-    inputs.push(segwit.clone());
-    let (net_fee, _) = estimate_network_fee(node, &inputs, &[dest_spk.clone(), fee_spk.clone()]);
-    crate::split::min_split_value_sat(fee_spk, dest_spk, net_fee)
+    inputs.push(bitcoin::ScriptBuf::new_p2wpkh(
+        &bitcoin::WPubkeyHash::all_zeros(),
+    ));
+    let mut outputs = dest_spks.to_vec();
+    outputs.push(fee_spk.clone());
+    estimate_network_fee(node, &inputs, &outputs)
 }
 
 /// How often the chain watcher reads both nodes, in seconds.
