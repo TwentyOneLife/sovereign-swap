@@ -1598,7 +1598,7 @@ impl Daemon {
                     200,
                     json!({"status": "done", "address": address, "coins": coins, "via": "electrum"}),
                 ),
-                Err(e) => (502, json!({ "error": e })),
+                Err((code, e)) => (code, json!({ "error": e })),
             };
         }
         // scantxoutset walks the whole (mainnet-sized) UTXO set and classify reads a tx per coin, which
@@ -3239,6 +3239,21 @@ fn scan_address(
     Ok(coins)
 }
 
+/// The most coins one Electrum address lookup classifies (design 0033). Each coin costs a node lookup
+/// and a classification inline in the request, so an address with more would outlast a proxy's
+/// timeout; it is refused with a reason, and the coins can still be named one by one.
+const MAX_LOOKUP_COINS: usize = 100;
+
+/// The refusal for an address holding `n` coins, if over [`MAX_LOOKUP_COINS`].
+fn too_many_coins(n: usize) -> Option<String> {
+    (n > MAX_LOOKUP_COINS).then(|| {
+        format!(
+            "this address holds {n} coins, more than the {MAX_LOOKUP_COINS} one lookup checks; \
+             enter its coins as txid:vout instead"
+        )
+    })
+}
+
 /// The `(txid, vout)` of each coin in an Electrum `blockchain.scripthash.listunspent` reply (design
 /// 0033); malformed entries are skipped.
 fn parse_listunspent(reply: &Value) -> Vec<(String, u32)> {
@@ -3265,32 +3280,39 @@ fn scan_address_electrum(
     xbtc: &crate::rpc::Client,
     fork_height: u32,
     address: &str,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, (u16, String)> {
+    let gateway = |e: String| (502, e);
     let script = address
         .parse::<bitcoin::Address<_>>()
-        .map_err(|_| "not a valid address".to_owned())?
+        .map_err(|_| (422, "not a valid address".to_owned()))?
         .assume_checked()
         .script_pubkey();
     let (host, port) = endpoint
         .rsplit_once(':')
         .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
-        .ok_or_else(|| "the BTC (Blake2b) Electrum endpoint is not host:port".to_owned())?;
+        .ok_or_else(|| {
+            gateway("the BTC (Blake2b) Electrum endpoint is not host:port".to_owned())
+        })?;
     let socks = endpoint.contains(".onion").then_some(tor);
     let client = crate::electrum::ElectrumClient::connect(host, port, socks)
-        .map_err(|e| format!("BTC (Blake2b) Electrum server: {e:?}"))?;
+        .map_err(|e| gateway(format!("BTC (Blake2b) Electrum server: {e:?}")))?;
     let reply = client
         .call(
             "blockchain.scripthash.listunspent",
             json!([crate::electrum::scripthash(&script)]),
         )
-        .map_err(|e| format!("BTC (Blake2b) Electrum server: {e:?}"))?;
-    let src = crate::split::NodeTxSource::new(xbtc).map_err(|e| e.to_string())?;
+        .map_err(|e| gateway(format!("BTC (Blake2b) Electrum server: {e:?}")))?;
+    let listed = parse_listunspent(&reply);
+    if let Some(e) = too_many_coins(listed.len()) {
+        return Err((422, e));
+    }
+    let src = crate::split::NodeTxSource::new(xbtc).map_err(|e| gateway(e.to_string()))?;
     let want = script.to_hex_string();
     let mut coins = Vec::new();
-    for (txid, vout) in parse_listunspent(&reply) {
+    for (txid, vout) in listed {
         let utxo = xbtc
             .call("gettxout", json!([txid, vout, true]))
-            .map_err(|e| format!("Blake2b node: {e:?}"))?;
+            .map_err(|e| gateway(format!("Blake2b node: {e:?}")))?;
         if utxo.is_null() || utxo["scriptPubKey"]["hex"].as_str() != Some(want.as_str()) {
             continue;
         }
@@ -3549,7 +3571,7 @@ fn serve_guard(bind: &str, has_basic_auth: bool) -> std::io::Result<()> {
 mod tests {
     use super::{
         bind_is_loopback, dest_shape_error, engine_call_on, parse_listunspent, resolve_tor_socks,
-        serve_guard, Dispatch, EngineCmd, ENGINE_CALL_TIMEOUT,
+        serve_guard, too_many_coins, Dispatch, EngineCmd, ENGINE_CALL_TIMEOUT, MAX_LOOKUP_COINS,
     };
     use serde_json::json;
     use std::sync::mpsc::{self, Sender};
@@ -3572,6 +3594,13 @@ mod tests {
             "coins in the mempool count; malformed entries are skipped"
         );
         assert!(parse_listunspent(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn a_lookup_refuses_an_address_with_too_many_coins() {
+        assert_eq!(too_many_coins(MAX_LOOKUP_COINS), None);
+        let e = too_many_coins(MAX_LOOKUP_COINS + 1).unwrap();
+        assert!(e.contains("101 coins") && e.contains("txid:vout"), "{e}");
     }
 
     #[test]

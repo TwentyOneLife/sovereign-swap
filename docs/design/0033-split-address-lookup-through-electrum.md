@@ -82,6 +82,11 @@ main path.
   is the node's, not the server's. A coin the server invents, or one at another address, is dropped;
   the regtest has the server list both. `prepare_input` and the classifier run again at Build, as for a
   coin typed by hand.
+- **Inline, with a coin cap.** The daemon serves each connection on its own thread, so a lookup never
+  blocks other requests. Each coin still costs a node lookup and a classification inside the request,
+  so an address holding more than 100 coins is refused (422) with a reason, and its coins can be
+  entered as `txid:vout`. This keeps the request inside a proxy's timeout (Tor, the StartOS
+  interface).
 - **Fallback.** `GET /split/scan/{id}` returns `progress`, the percent from `scantxoutset status`;
   `DELETE /split/scan/{id}` runs `scantxoutset abort` and ends the job as `cancelled`. The node runs one
   scan at a time, so abort stops the one running.
