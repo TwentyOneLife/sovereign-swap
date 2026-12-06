@@ -368,6 +368,43 @@ fn split_build_sign_submit_through_the_daemon() {
         "build must refuse an already separated coin: {body}"
     );
     assert!(body.contains("already spent"), "{body}");
+
+    // Regression (2026-12-06, release test on the live node): a marker spent outside a split (the
+    // operator swept the funding wallet) stayed in the saved pool, so /split/markers and /status kept
+    // counting it. A marker scan now drops every pool marker the wallet no longer lists.
+    let swap = xbtc.rpc.wallet(&swap_wallet_name);
+    let fresh = swap
+        .call("getnewaddress", json!(["", "bech32"]))
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    xbtc.call("generatetoaddress", json!([1, fresh]));
+    xbtc.mine(101);
+    let (code, body) = request(&addr, "POST", "/split/markers", &token, "");
+    assert_eq!(code, 200, "markers failed: {body}");
+    let before: Value = serde_json::from_str(&body).unwrap();
+    assert!(before["available"].as_u64().unwrap() >= 1, "{before}");
+    xbtc.call("createwallet", json!(["sweep-target"]));
+    let outside = xbtc
+        .rpc
+        .wallet("sweep-target")
+        .call("getnewaddress", json!(["", "bech32"]))
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    swap.call("sendall", json!([[outside.clone()]]))
+        .expect("sweep the funding wallet");
+    xbtc.call("generatetoaddress", json!([1, outside]));
+    let (code, body) = request(&addr, "POST", "/split/markers", &token, "");
+    assert_eq!(code, 200, "markers failed: {body}");
+    let after: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        after["available"],
+        json!(0),
+        "swept markers must leave the pool: before {before}, after {after}"
+    );
 }
 
 fn classify(addr: &str, token: &str, body: &str) -> (u16, String) {
