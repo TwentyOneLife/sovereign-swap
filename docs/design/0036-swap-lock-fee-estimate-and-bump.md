@@ -1,7 +1,8 @@
 # 0036 Swap lock fee: estimate it, raise a stuck lock, warn before the timelock
 
 Status: design, decided 2026-12-05. Builds on [0015](0015-safe-swap-lifecycle.md) (the swap lifecycle)
-and [0017](0017-user-held-signing-psbt-handoff.md) (interactive funding). Not yet implemented.
+and [0017](0017-user-held-signing-psbt-handoff.md) (interactive funding). Steps 1 and 4 are implemented;
+steps 2 and 3 (the bump and the warning) are not yet.
 
 ## Problem
 
@@ -71,3 +72,16 @@ counterparty has before the timelock, which is what keeps a swap safe.
 
 Owner, 2026-12-05: as proposed. Caps 100 sat/vB on BTC (SHA256) and 50 on BTC (Blake2b), a bump after 3
 blocks, the warning at a quarter of the window.
+
+## Implementation notes
+
+- **Step 1.** `engine::lock_fee_rate_sat_vb`: the 3-block conservative estimate (through the chain's
+  backend, so an Electrum endpoint estimates when one is configured), capped by `lock_fee_cap_sat_vb`,
+  never below the configured rate nor the node's `mempoolminfee` (rounded up). The cap bounds the
+  estimate only: a floor the operator set above it, or a node minimum above it, still applies, because
+  the first is an explicit choice and a lock under the second does not relay. The caps are constants;
+  making them settings would need the package's config to follow.
+- **Step 4.** The record keeps the rate the lock was funded at (`lock_fee_rate_sat_vb`, absent in older
+  records and when the wallet or the user's own wallet chose it). The swap detail returns the rate, the
+  fee (the rate times the signed lock's vsize, within a few sats of what the wallet paid) and the chain's
+  2-block estimate now; the web app shows them in "What this swap costs you".
