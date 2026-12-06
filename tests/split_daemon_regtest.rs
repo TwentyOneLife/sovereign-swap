@@ -108,12 +108,17 @@ fn split_build_sign_submit_through_the_daemon() {
         .as_str()
         .unwrap()
         .to_owned();
-    xbtc.call("generatetoaddress", json!([1, marker_addr]));
-    xbtc.mine(101); // mature the marker coinbase
+    xbtc.call("generatetoaddress", json!([1, marker_addr.clone()]));
+    let coinbase = xbtc.coinbase_txid(xbtc.height());
+    // Mature the coinbase. Design 0035: the pool takes only marker-sized coins, so split a 300-sat
+    // marker off it (the rest returns to the swap wallet as change, too big to be a marker).
+    xbtc.mine(101);
+    let swap = xbtc.rpc.wallet(&swap_wallet_name);
+    xbtc.split_off_marker(&swap, &coinbase, &marker_addr, 300);
 
     // #312: the funding-view replay pre-check over the daemon's own (hot) Blake2b funding wallet. Its
-    // only UTXO is the post-fork Blake2b coinbase above, which does NOT exist on the BTC node, so it
-    // is safe and nothing is flagged. This also proves the handler checks the xbtc wallet against the
+    // UTXOs (the marker and the change) descend only from the post-fork Blake2b coinbase above, which
+    // does NOT exist on the BTC node, so they are safe and nothing is flagged. This also proves the handler checks the xbtc wallet against the
     // OTHER chain (btc): were it checked against xbtc itself, that coin would read as unspent/replayable.
     let (code, body) = request(
         &addr,
@@ -322,10 +327,35 @@ fn split_build_sign_submit_through_the_daemon() {
     assert_eq!(code, 200, "submit failed: {body}");
     let out: Value = serde_json::from_str(&body).unwrap();
     let txid = out["txid"].as_str().unwrap();
-    // The split's change is tainted, never lent again.
+    // Design 0035: the marker is consumed, nothing is tainted (there is no marker change).
     let m = markers(&addr, &token);
-    assert_eq!(m["tainted"], json!(1), "{m}");
+    assert_eq!(m["tainted"], json!(0), "{m}");
     assert_eq!(m["reserved"], json!(0), "{m}");
+    assert_eq!(m["available"].as_u64().unwrap() + 1, lendable, "{m}");
+    // Two outputs: the separated value and the service fee. The marker pays the network fee first;
+    // the user pays only the rest, as Build reported.
+    let split = xbtc.call("getrawtransaction", json!([txid, true]));
+    assert_eq!(split["vout"].as_array().unwrap().len(), 2, "{split}");
+    let built_marker_fee = built["marker_fee_sat"].as_u64().unwrap();
+    assert_eq!(built_marker_fee, 300, "{built}");
+    let user_fee = built["network_fee_sat"].as_u64().unwrap();
+    let sha_value = (xbtc.call("getrawtransaction", json!([sha, true]))["vout"][0]["value"]
+        .as_f64()
+        .unwrap()
+        * 1e8)
+        .round() as u64;
+    let out_sum: u64 = split["vout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["value"].as_f64().unwrap() * 1e8).round() as u64)
+        .sum();
+    // The transaction's fee is the whole marker plus the user's share; nothing else leaves the outputs.
+    assert_eq!(
+        sha_value + built_marker_fee - out_sum,
+        built_marker_fee + user_fee,
+        "the network fee is the marker plus the user's share: {built}"
+    );
 
     // The move is live on Blake2b; on SHA256 it is rejected for missing inputs (the marker is absent).
     let hex = xbtc.call("getrawtransaction", json!([txid]));
@@ -372,15 +402,16 @@ fn split_build_sign_submit_through_the_daemon() {
     // Regression (2026-12-06, release test on the live node): a marker spent outside a split (the
     // operator swept the funding wallet) stayed in the saved pool, so /split/markers and /status kept
     // counting it. A marker scan now drops every pool marker the wallet no longer lists.
-    let swap = xbtc.rpc.wallet(&swap_wallet_name);
     let fresh = swap
         .call("getnewaddress", json!(["", "bech32"]))
         .unwrap()
         .as_str()
         .unwrap()
         .to_owned();
-    xbtc.call("generatetoaddress", json!([1, fresh]));
+    xbtc.call("generatetoaddress", json!([1, fresh.clone()]));
+    let fresh_coinbase = xbtc.coinbase_txid(xbtc.height());
     xbtc.mine(101);
+    xbtc.split_off_marker(&swap, &fresh_coinbase, &fresh, 300);
     let (code, body) = request(&addr, "POST", "/split/markers", &token, "");
     assert_eq!(code, 200, "markers failed: {body}");
     let before: Value = serde_json::from_str(&body).unwrap();
@@ -463,15 +494,18 @@ fn split_signs_a_coin_held_in_the_daemon_hot_funding_wallet() {
         .to_owned();
     let swap = xbtc.rpc.wallet(&swap_wallet_name);
 
-    // A matured post-fork Blake2b-Coin in the swap wallet, to lend as the marker.
+    // A matured post-fork Blake2b-Coin in the swap wallet, and a 300-sat marker split off it (design
+    // 0035: the pool takes only marker-sized coins).
     let marker_addr = swap
         .call("getnewaddress", json!(["", "bech32"]))
         .unwrap()
         .as_str()
         .unwrap()
         .to_owned();
-    xbtc.call("generatetoaddress", json!([1, marker_addr]));
+    xbtc.call("generatetoaddress", json!([1, marker_addr.clone()]));
+    let coinbase = xbtc.coinbase_txid(xbtc.height());
     xbtc.mine(101);
+    xbtc.split_off_marker(&swap, &coinbase, &marker_addr, 300);
 
     // Make the DAEMON's hot funding wallet own the pre-fork SHA-Coin: import the mining wallet's PRIVATE
     // descriptors into it at timestamp 0 so it rescans and can sign the existing block-60 coinbase, without
@@ -560,12 +594,14 @@ fn split_signs_a_coin_held_in_the_daemon_hot_funding_wallet() {
     );
 
     // Build with NO dest: for a daemon-owned coin the daemon must pick a funding-wallet address itself.
+    // It replaces the job above, as the web app does, so the single marker is free again.
+    let first = built_ext["job_id"].as_str().unwrap();
     let (code, body) = request(
         &addr,
         "POST",
         "/split/build",
         &token,
-        &format!(r#"{{"sha_coins":[{{"txid":"{sha}","vout":0}}]}}"#),
+        &format!(r#"{{"sha_coins":[{{"txid":"{sha}","vout":0}}],"replaces":"{first}"}}"#),
     );
     assert_eq!(code, 200, "build failed: {body}");
     let built: Value = serde_json::from_str(&body).unwrap();
@@ -677,6 +713,22 @@ fn split_in_descriptor_backed_cold_funding_is_user_signed() {
         "engine with cold (descriptor-backed) Blake2b funding did not start: {status}"
     );
 
+    // Design 0035: a 300-sat marker split off a post-fork coinbase of 'w' (the watched wallet). And a
+    // smaller marker-sized coin paid to the FEE address, which 'w' also owns: the pool uses the
+    // smallest marker, so only the scan's fee-address skip keeps a service fee output out of the pool.
+    let (marker_txid, _) = xbtc.split_off_marker(
+        &xbtc.wallet(),
+        &pair.blake2b_coin_txid(),
+        &xbtc.new_bech32_address(),
+        300,
+    );
+    let (fee_coin_txid, _) = xbtc.split_off_marker(
+        &xbtc.wallet(),
+        &xbtc.coinbase_txid(FORK as u64 + 1),
+        &fee_addr,
+        294,
+    );
+
     let sha = pair.knots_sha_coin_txid();
     // Cold funding needs a user-chosen destination (the daemon signs nothing and picks nothing).
     let dest = xbtc.new_bech32_address();
@@ -701,6 +753,11 @@ fn split_in_descriptor_backed_cold_funding_is_user_signed() {
     // can find its keys; the direct PSBT build carries none. Core's walletprocesspsbt signs by script and
     // would pass without them, so assert them here. Both the marker and the coin input must carry one.
     let decoded = xbtc.call("decodepsbt", json!([psbt]));
+    assert_eq!(
+        built["marker"]["txid"].as_str(),
+        Some(marker_txid.as_str()),
+        "the coin paid to the fee address ({fee_coin_txid}) must never be a marker: {body}"
+    );
     let marker_txid = built["marker"]["txid"].as_str().unwrap();
     let marker_vout = built["marker"]["vout"].as_u64().unwrap();
     let inputs = decoded["tx"]["vin"].as_array().unwrap();

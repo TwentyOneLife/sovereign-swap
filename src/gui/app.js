@@ -1753,8 +1753,12 @@ function loadSplit() {
       splitJob.job_id = r.job_id;
       sessionStorage.setItem("splitJob", r.job_id);
       gate();
-      const cost = "Service fee " + fmtSats(r.fee_sat) + " XBT, network fee " + fmtSats(r.network_fee_sat) +
-        " XBT (" + Number(r.fee_rate_sat_vb).toFixed(1) + " sat/vB).";
+      // Design 0035: the consumed marker pays the network fee first; the user pays only the rest.
+      const rate = " (" + Number(r.fee_rate_sat_vb).toFixed(1) + " sat/vB)";
+      const netFee = r.network_fee_sat > 0
+        ? "network fee " + fmtSats(r.network_fee_sat) + " XBT from your coin, the rest paid by our marker" + rate + "."
+        : "network fee paid by our marker" + rate + ", none from your coin.";
+      const cost = "Service fee " + fmtSats(r.fee_sat) + " XBT, " + netFee;
       if (r.daemon_signed) {
         // #314: the coin is in the swap's hot funding wallet; there is no PSBT for you to sign. The
         // daemon co-signs the coin and the marker and broadcasts, so submit the built PSBT straight through.

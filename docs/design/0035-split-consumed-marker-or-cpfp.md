@@ -1,7 +1,7 @@
 # 0035 Split: a consumed marker, and how a stuck split is sped up
 
-Status: design, decided 2026-12-05 (B, the consumed marker). Changes [0024](0024-coin-split-replay-protection.md) (the lent-marker
-move). Not yet implemented. Two requests from an end-user test conflict, so they are decided together.
+Status: decided 2026-12-05 (B, the consumed marker). Changes [0024](0024-coin-split-replay-protection.md) (the lent-marker
+move). The consumed marker is implemented; "Speed up" is not yet. Two requests from an end-user test conflict, so they are decided together.
 
 ## Problem
 
@@ -86,3 +86,17 @@ rare case is the smaller cost.
 
 Owner, 2026-12-05: B, the consumed marker. Refill size about 300 sats; "Speed up" is planned with it and may
 follow in a later release if the consumed marker is ready first.
+
+## Implementation notes
+
+Two additions found while building it, and one interface change:
+
+- **A largest marker.** A consumed marker goes whole to the fee, so a big coin of the funding wallet,
+  if ever picked, would be burned. The pool takes only coins from `MIN_MARKER_SAT` (294) to
+  `MAX_MARKER_SAT` (1,000); a larger coin stays in the wallet for refills. The 1,000-sat markers made
+  before this change stay usable.
+- **The fee address, not a taint.** With no taint entry, a service fee output paid to an address of the
+  funding wallet could look like a marker (it is a child of a marker). The marker scan skips every coin
+  paid to a configured BTC (Blake2b) fee address instead.
+- **Build reports the marker's part.** Build returns `marker_fee_sat` beside `network_fee_sat` (the
+  user's part), and the web app shows both.

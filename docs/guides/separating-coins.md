@@ -19,8 +19,8 @@ how you sign, separating is free: just follow the steps below, or simply spend t
 
 **If you can only sign the old way** - a hardware wallet, Sparrow, Electrum, an old SeedSigner - this
 by-hand method does not work for you: those signatures are valid on both chains, so nothing is separated
-(see "What can go wrong"). Use the **Split tab in the web UI** instead. It lends a Blake2b-only "marker"
-coin (and recovers it) so the move cannot exist on the BTC (SHA256) chain regardless of how you sign; you sign on
+(see "What can go wrong"). Use the **Split tab in the web UI** instead. It adds a small Blake2b-only "marker"
+coin, spent into the network fee, so the move cannot exist on the BTC (SHA256) chain regardless of how you sign; you sign on
 your own device, non-custodial, for a 0.5% fee. See
 [design 0024](/design/0024-coin-split-replay-protection) for how it works.
 

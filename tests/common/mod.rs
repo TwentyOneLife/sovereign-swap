@@ -153,6 +153,53 @@ impl Node {
         a
     }
 
+    /// Split a marker-sized coin of `sat` off `from_txid:0` (a matured coinbase that `wallet` owns) to
+    /// `to_addr`, confirm it, and return its outpoint. Since design 0035 a marker is consumed into the
+    /// fee and the pool takes only marker-sized coins, so a coinbase can no longer be the marker itself.
+    /// The input is pinned, so the new coin descends only from `from_txid`; the rest returns as change.
+    pub fn split_off_marker(
+        &self,
+        wallet: &Client,
+        from_txid: &str,
+        to_addr: &str,
+        sat: u64,
+    ) -> (String, u32) {
+        let btc = format!("{}.{:08}", sat / 100_000_000, sat % 100_000_000);
+        let funded = wallet
+            .call(
+                "walletcreatefundedpsbt",
+                json!([
+                    [{"txid": from_txid, "vout": 0}],
+                    [{ to_addr: btc.parse::<f64>().unwrap() }],
+                    0,
+                    {"add_inputs": false, "fee_rate": 2}
+                ]),
+            )
+            .unwrap();
+        let signed = wallet
+            .call("walletprocesspsbt", json!([funded["psbt"]]))
+            .unwrap();
+        let hex = self.call("finalizepsbt", json!([signed["psbt"]]))["hex"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let txid = self
+            .call("sendrawtransaction", json!([hex]))
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self.mine(1);
+        let tx = self.call("getrawtransaction", json!([txid, true]));
+        let vout = tx["vout"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["scriptPubKey"]["address"].as_str() == Some(to_addr))
+            .and_then(|o| o["n"].as_u64())
+            .expect("the marker output") as u32;
+        (txid, vout)
+    }
+
     pub fn mine(&self, blocks: u32) {
         let address = self.new_address();
         self.call("generatetoaddress", json!([blocks, address]));

@@ -1886,6 +1886,8 @@ impl Daemon {
             );
         };
         let marker_out = (marker_input.input.txid.clone(), marker_input.input.vout);
+        // The consumed marker's whole value goes to the network fee (design 0035).
+        let marker_fee_sat = marker_input.input.value_sat;
 
         // Build. On any failure, release the reservation.
         // psbt, project fee, unsigned tx hex, protected value, network fee, network fee rate
@@ -1893,42 +1895,17 @@ impl Daemon {
         let build = (|| -> Result<Built, (u16, Value)> {
             let mut prepared = user_inputs;
             prepared.push(marker_input);
-            // The marker is recovered to a change address of the funding wallet. A keyed (hot) wallet
-            // holds all four descriptor types, so keep its historical bech32 change. A watch-only (cold)
-            // wallet may hold only one type, and the node default (legacy on Knots) would error "no legacy
-            // addresses available"; match the type to its own active change descriptor (wpkh/tr/pkh/sh, #310).
-            let change_type = if xbtc_keyed {
-                "bech32"
-            } else {
-                change_address_type(&wallet)
-            };
-            let change_str = match wallet.call("getrawchangeaddress", json!([change_type])) {
-                Ok(v) => v
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or((502, json!({"error": "change address was not a string"})))?,
-                Err(e) => {
-                    return Err((
-                        502,
-                        json!({"error": format!("could not get a change address: {e:?}")}),
-                    ))
-                }
-            };
-            let change =
-                parse_addr(&change_str).ok_or((502, json!({"error": "bad change address"})))?;
+            // Two outputs, no marker change (design 0035): the marker is consumed into the network
+            // fee, and the user pays only what it does not cover.
             let input_scripts: Vec<_> = prepared.iter().map(|p| p.script_pubkey.clone()).collect();
-            let (net_fee, rate) = estimate_network_fee(
+            let (needed_fee, rate) = estimate_network_fee(
                 &wallet,
                 &input_scripts,
-                &[
-                    dest.script_pubkey(),
-                    fee_addr.script_pubkey(),
-                    change.script_pubkey(),
-                ],
+                &[dest.script_pubkey(), fee_addr.script_pubkey()],
             );
-            let psbt =
-                crate::split::build_split_psbt(&prepared, &dest, &fee_addr, &change, net_fee)
-                    .map_err(|e| (422, json!({"error": format!("{e}")})))?;
+            let net_fee = crate::split::user_network_fee_sat(needed_fee, marker_fee_sat);
+            let psbt = crate::split::build_split_psbt(&prepared, &dest, &fee_addr, needed_fee)
+                .map_err(|e| (422, json!({"error": format!("{e}")})))?;
             // #310: the PSBT is built directly, so its inputs carry no BIP32 derivation. A watch-only
             // (cold) funding wallet is signed by the USER's own wallet or an air-gapped device (Sparrow,
             // SeedSigner), which finds keys by derivation path, so add the derivations the funding wallet
@@ -1997,9 +1974,11 @@ impl Daemon {
                 "job_id": job_id,
                 "psbt": psbt,
                 "fee_sat": fee_sat,
-                // The network fee the user pays out of their own output, and its rate, so the web app
+                // The part of the network fee the user pays out of their own output (usually 0: the
+                // consumed marker pays it), the marker's own contribution, and the rate, so the web app
                 // can show the full cost before the user signs.
                 "network_fee_sat": network_fee_sat,
+                "marker_fee_sat": marker_fee_sat,
                 "fee_rate_sat_vb": fee_rate,
                 "marker": {"txid": marker_out.0, "vout": marker_out.1},
                 // #314: true when the daemon signs the coin inputs itself (a hot funding-wallet coin), so
@@ -2223,9 +2202,28 @@ impl Daemon {
     /// after `require_txindex` on `btc`.
     fn refresh_markers(&self, wallet: &Client, xbtc: &Client, btc: &Client, fork_height: u32) {
         // A failed `listunspent` must not empty the pool: skip the whole scan and try again next time.
-        let Some(unspent) = try_list_unspent(wallet) else {
+        let Some(listed) = try_list_unspent_addressed(wallet) else {
             return;
         };
+        // A coin paid to a fee address is never a marker: since design 0035 nothing is tainted, and a
+        // service fee output in the funding wallet has a user's coin in its history.
+        let fee_addresses: std::collections::HashSet<String> = {
+            let s = &self.state.lock().unwrap().settings;
+            std::iter::once(&s.fee_xbtc_address)
+                .chain(s.fee_xbtc_addresses.iter())
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect()
+        };
+        let unspent: Vec<(String, u32, u64)> = listed
+            .iter()
+            .map(|(t, v, sat, _)| (t.clone(), *v, *sat))
+            .collect();
+        let fee_paid: std::collections::HashSet<(String, u32)> = listed
+            .into_iter()
+            .filter(|(_, _, _, a)| fee_addresses.contains(a))
+            .map(|(t, v, _, _)| (t, v))
+            .collect();
         let mut candidates: Vec<(String, u32, u64)> = {
             let mut st = self.split.lock().unwrap();
             let held: std::collections::HashSet<(String, u32)> =
@@ -2233,7 +2231,9 @@ impl Daemon {
             st.pool.retain_unspent(&held);
             unspent
                 .into_iter()
-                .filter(|(t, v, sat)| st.marker_candidate(t, *v, *sat))
+                .filter(|(t, v, sat)| {
+                    !fee_paid.contains(&(t.clone(), *v)) && st.marker_candidate(t, *v, *sat)
+                })
                 .collect()
         };
         candidates.sort_by_key(|c| c.2);
@@ -2424,10 +2424,10 @@ impl Daemon {
             }
         };
         {
-            // Broadcast accepted: the marker is spent and its recovered change is output of THIS tx, so
-            // taint `txid` (finish_job) - the change can never be lent as a future marker.
+            // Broadcast accepted: the marker is consumed. No taint entry (design 0035): the split has
+            // no marker change, and the marker scan skips the fee address.
             let mut st = self.split.lock().unwrap();
-            st.finish_job(job_id, txid.clone());
+            st.finish_job(job_id);
             // Record the completed split in the History ledger (#218).
             st.record_submit(job_id, txid.clone(), unix_now());
             let _ = st.save(&self.data_dir.join("split.json"));
@@ -3102,6 +3102,16 @@ fn list_unspent(wallet: &Client) -> Vec<(String, u32, u64)> {
 /// The wallet's confirmed unspent coins, or `None` when the node could not be asked (so a caller can
 /// tell "no coins" from "no answer").
 fn try_list_unspent(wallet: &Client) -> Option<Vec<(String, u32, u64)>> {
+    Some(
+        try_list_unspent_addressed(wallet)?
+            .into_iter()
+            .map(|(t, v, sat, _)| (t, v, sat))
+            .collect(),
+    )
+}
+
+/// `try_list_unspent` with each coin's address (empty when the node gives none).
+fn try_list_unspent_addressed(wallet: &Client) -> Option<Vec<(String, u32, u64, String)>> {
     let listed = wallet.call("listunspent", json!([1])).ok()?;
     Some(
         listed
@@ -3112,38 +3122,11 @@ fn try_list_unspent(wallet: &Client) -> Option<Vec<(String, u32, u64)>> {
                     u["txid"].as_str()?.to_owned(),
                     u["vout"].as_u64()? as u32,
                     (u["amount"].as_f64()? * 1e8).round() as u64,
+                    u["address"].as_str().unwrap_or("").to_owned(),
                 ))
             })
             .collect(),
     )
-}
-
-/// The `getrawchangeaddress`/`getnewaddress` address-type matching the wallet's own active change
-/// descriptor, so a change address is derivable whatever the descriptor is. A watch-only (cold) funding
-/// wallet may hold only one type, and the node default (legacy on Knots) would error on a wpkh/tr wallet;
-/// a keyed (hot) wallet holds all four, so any type works. Falls back to `bech32` (the common wpkh case).
-fn change_address_type(wallet: &Client) -> &'static str {
-    let listed = wallet
-        .call("listdescriptors", json!([]))
-        .unwrap_or(Value::Null);
-    let desc = listed["descriptors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|d| {
-            d["internal"].as_bool().unwrap_or(false) && d["active"].as_bool().unwrap_or(false)
-        })
-        .and_then(|d| d["desc"].as_str())
-        .unwrap_or("");
-    if desc.starts_with("tr(") {
-        "bech32m"
-    } else if desc.starts_with("sh(") {
-        "p2sh-segwit"
-    } else if desc.starts_with("pkh(") {
-        "legacy"
-    } else {
-        "bech32" // wpkh/wsh and the default
-    }
 }
 
 /// Classify a coin by its funding txid on the Blake2b node (for the marker auto-scan).
@@ -3181,8 +3164,9 @@ fn estimate_network_fee(
 }
 
 /// The smallest coin the split service can separate, before a marker is chosen: the network fee is
-/// estimated with a native segwit marker and change (what a hot funding wallet lends and recovers to),
-/// so it can differ from the exact build by a few sats; `build_split_psbt` makes the final check.
+/// estimated with a native segwit marker and the two outputs, and counted as if the user paid all of it
+/// (the marker usually pays it), so this never admits a coin the build would refuse; `build_split_psbt`
+/// makes the final check.
 fn split_min_coin_sat(
     node: &Client,
     user_inputs: &[bitcoin::ScriptBuf],
@@ -3193,8 +3177,7 @@ fn split_min_coin_sat(
     let segwit = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
     let mut inputs = user_inputs.to_vec();
     inputs.push(segwit.clone());
-    let (net_fee, _) =
-        estimate_network_fee(node, &inputs, &[dest_spk.clone(), fee_spk.clone(), segwit]);
+    let (net_fee, _) = estimate_network_fee(node, &inputs, &[dest_spk.clone(), fee_spk.clone()]);
     crate::split::min_split_value_sat(fee_spk, dest_spk, net_fee)
 }
 

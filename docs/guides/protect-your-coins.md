@@ -30,17 +30,20 @@ for.)
 
 ## How it works, in plain terms
 
-We lend you a small BTC (Blake2b) "marker" coin and take it straight back as change. Because that marker
-exists only on BTC (Blake2b), the whole transaction can exist only there too, no matter how your coin is
-signed. That is what makes the move impossible to replay. It is non-custodial: you sign on your own
-device, and we only ever sign the marker we are lending to ourselves.
+We add a small BTC (Blake2b) "marker" coin of ours to your transaction, and its whole value goes to the
+network fee. Because that marker exists only on BTC (Blake2b), the whole transaction can exist only there
+too, no matter how your coin is signed. That is what makes the move impossible to replay. The marker
+usually pays the whole network fee, so you pay only the part above it, which is mostly nothing. It is
+non-custodial: you sign on your own device, and we only ever sign our own marker.
 
 ## The steps
 
 1. **Check the coin.** Paste your pre-fork coin (from Sparrow) and press Check. We confirm it is a
    pre-fork coin that still needs protecting.
 2. **Build.** We build an unsigned transaction that moves your coin, on BTC (Blake2b), to your Shrike
-   address, with the marker included. Fee: 0.5% of the coin, taken in BTC (Blake2b).
+   address, with the marker included. Two outputs: your coin's value, less the fee, to your address, and
+   the service fee to us. Fee: 0.5% of the coin, taken in BTC (Blake2b), plus any network fee the marker
+   does not cover.
 3. **Sign.** Open that transaction in Sparrow, sign it, and paste it back. We never see your keys.
 4. **Broadcast.** We check it is exactly the transaction we built, co-sign the marker, and broadcast it.
 5. **Confirm.** After 12 BTC (Blake2b) confirmations, press Verify. It proves the move can never be
