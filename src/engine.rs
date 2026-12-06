@@ -2413,8 +2413,8 @@ impl<T: Transport> Engine<T> {
 
     /// Design 0036: our lock while it waits for a block. Records when it was first seen, marks it slow
     /// after a quarter of our side's lock window, and raises its fee (`lock_bump_rate`) when this
-    /// chain's signer can sign a fee-only replacement (hot or remote signer; never output-only or
-    /// interactive, which get the warning). The replacement is stored before it is broadcast, so a
+    /// chain's signer can sign a fee-only replacement (the hot wallet signer, tested; a remote signer
+    /// takes the same `sign` call, untested; never output-only or interactive, which get the warning). The replacement is stored before it is broadcast, so a
     /// restart resends it. Once a version confirms, the record follows it. Never fails the tick: a
     /// failed raise is logged and the swap goes on exactly as before.
     fn tend_own_lock(&mut self, i: usize, view: &ChainView) {

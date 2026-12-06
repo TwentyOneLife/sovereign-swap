@@ -2,7 +2,7 @@
 
 Status: design, decided 2026-12-05. Builds on [0015](0015-safe-swap-lifecycle.md) (the swap lifecycle)
 and [0017](0017-user-held-signing-psbt-handoff.md) (interactive funding). Steps 1, 3 and 4 are implemented,
-and step 2 for a lock the engine's own signer signs; the parked bump for cold and interactive funding is
+and step 2 for a lock the hot funding wallet signs (a remote signer takes the same call, untested); the parked bump for cold and interactive funding is
 not yet.
 
 ## Problem
@@ -112,3 +112,8 @@ blocks, the warning at a quarter of the window.
   then any other, so it follows the replacement. It never hides an entry, because a just-mined one can
   leave the mempool before the wallet counts its block. An Electrum backend reads the server's view
   and needs no such rule.
+- **Fee-bearing locks.** Checked by reading the verify side and by a test: the counterparty finds a
+  normal fee output by script and value, and the silent-payment proof is built from the lock's inputs
+  and searches all outputs, so neither depends on the txid or on output order. No wire message carries
+  the lock's txid. Regtest `a_raised_fee_bearing_lock_still_verifies` (a silent-payment fee on both
+  legs) raises the maker's lock and the swap completes; 8 of 8 parallel runs passed.
