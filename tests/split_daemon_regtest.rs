@@ -1019,3 +1019,139 @@ fn split_several_coins_per_job_through_the_daemon() {
     assert_eq!(code, 200, "{body}");
     assert!(body.contains(&format!("{d1}, {d2}")), "{body}");
 }
+
+/// A canned Electrum server: every connection gets `listunspent` as the answer to each request line.
+/// Stands in for Shulcrum, which the forked regtest pair needs (stock Fulcrum refuses the Blake2b
+/// headers) and CI does not have (design 0033, test plan). Returns the port.
+fn canned_electrum(listunspent: Value) -> u16 {
+    use std::io::BufRead;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let reply = listunspent.clone();
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                for line in std::io::BufReader::new(stream)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        break;
+                    };
+                    let result = match req["method"].as_str() {
+                        Some("blockchain.scripthash.listunspent") => reply.clone(),
+                        _ => Value::Null,
+                    };
+                    let out = json!({"id": req["id"], "result": result}).to_string() + "\n";
+                    if writer.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Design 0033: with a BTC (Blake2b) Electrum server set, `/split/scan` answers at once (no job). Every
+/// coin the server names is checked again on the node: the pre-fork coin needs protecting, a post-fork
+/// coin at the same address does not, and an invented coin or one paying another address is dropped,
+/// so a lying server can hide a coin but never add one.
+#[test]
+fn an_address_is_looked_up_through_electrum() {
+    const FORK: u32 = 110;
+    let Some(pair) = ForkedPair::start(FORK) else {
+        return;
+    };
+    let (btc, xbtc) = (&pair.btc, &pair.xbtc);
+    let sha = pair.knots_sha_coin_txid();
+    let coin_addr = xbtc.call("getrawtransaction", json!([sha, true]))["vout"][0]["scriptPubKey"]
+        ["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A post-fork coin at the same address: a coinbase mined to it after the fork, so Blake2b-only
+    // (a coin sent there from the wallet would descend from pre-fork coins and be a SHA-Coin itself).
+    xbtc.call("generatetoaddress", json!([1, coin_addr]));
+    let post = xbtc.coinbase_txid(xbtc.height());
+    let elsewhere = xbtc
+        .call("sendtoaddress", json!([xbtc.new_bech32_address(), 0.001]))
+        .as_str()
+        .unwrap()
+        .to_owned();
+    xbtc.mine(1);
+    let elsewhere_vout = xbtc.call("getrawtransaction", json!([elsewhere, true]))["vout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["value"].as_f64() == Some(0.001))
+        .map(|o| o["n"].as_u64().unwrap())
+        .unwrap();
+    let port = canned_electrum(json!([
+        {"tx_hash": sha, "tx_pos": 0, "value": 1, "height": 1},
+        {"tx_hash": post, "tx_pos": 0, "value": 1, "height": 200},
+        {"tx_hash": "ab".repeat(32), "tx_pos": 0, "value": 50_000, "height": 150},
+        {"tx_hash": elsewhere, "tx_pos": elsewhere_vout, "value": 100_000, "height": 200}
+    ]));
+
+    let relay = RelayServer::new(RelayConfig::default())
+        .spawn("127.0.0.1:0")
+        .unwrap();
+    let fee_addr = xbtc.new_bech32_address();
+    let dir = std::env::temp_dir().join(format!(
+        "sovswap-split-electrum-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The engine reads chain data through the same endpoint when one is set; it is not used here.
+    let settings = format!(
+        r#"{{"btc_node":"http://127.0.0.1:{bp}","xbtc_node":"http://127.0.0.1:{xp}","relays":["{relay}"],
+            "signer":"hot","btc_conf":1,"xbtc_conf":1,"margin_blocks":2,
+            "btc_rpc_user":"u","btc_rpc_pass":"p","xbtc_rpc_user":"u","xbtc_rpc_pass":"p",
+            "fee_enabled":true,"fee_xbtc_address":"{fee_addr}","split_fork_height":{FORK},
+            "xbtc_electrum":"127.0.0.1:{port}"}}"#,
+        bp = btc.rpc_port,
+        xp = xbtc.rpc_port,
+    );
+    std::fs::write(dir.join("settings.json"), settings).unwrap();
+    let (addr, token) = Daemon::open(&dir).unwrap().spawn().unwrap();
+
+    let started = Instant::now();
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/scan",
+        &token,
+        &format!(r#"{{"address":"{coin_addr}"}}"#),
+    );
+    assert_eq!(code, 200, "an Electrum lookup answers at once: {body}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], json!("done"));
+    assert_eq!(v["via"], json!("electrum"));
+    let coins = v["coins"].as_array().unwrap();
+    assert_eq!(
+        coins.len(),
+        2,
+        "the invented coin and the other address's coin are dropped: {v}"
+    );
+    let of = |txid: &str| coins.iter().find(|c| c["txid"] == json!(txid)).unwrap();
+    assert_eq!(
+        of(&sha)["needs_split"],
+        json!(true),
+        "the pre-fork coin: {v}"
+    );
+    assert!(
+        of(&sha)["value_sat"].as_u64().unwrap() > 1,
+        "the value comes from the node, not the server: {v}"
+    );
+    assert_eq!(
+        of(&post)["needs_split"],
+        json!(false),
+        "the post-fork coin: {v}"
+    );
+    assert_eq!(of(&post)["kind"], json!("blake2b_coin"), "{v}");
+}

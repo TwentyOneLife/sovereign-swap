@@ -52,7 +52,10 @@ non-custodial: you sign on your own device, and we only ever sign our own marker
 ## Several coins in one job
 
 The address field and the coin field each take a list, one per line. Every pre-fork coin at each
-address is included, up to 20 coins in one job. Give one destination to send them all there, or one
+address is included, up to 20 coins in one job and 20 addresses in one Find. Finding an address's
+coins takes a second when the service has a BTC (Blake2b) Electrum server; without one, the node scans
+the whole chain, which can take up to an hour (the page shows its progress and lets you cancel). A
+specific coin (`txid:vout`) is always checked at once. Give one destination to send them all there, or one
 destination per source to pair them in order: the first source to the first destination, and so on.
 Any other count is refused with a warning. Each destination receives its coins' value less its share of
 the fee, in proportion to value, and the Build step shows each share. A small coin that is too small to

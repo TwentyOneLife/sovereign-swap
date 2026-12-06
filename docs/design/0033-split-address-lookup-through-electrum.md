@@ -1,7 +1,8 @@
 # 0033 Split: look up an address's coins through the Electrum server
 
 Status: design, decided 2026-12-05 (no wallet descriptor; see Decision). Builds on [0024](0024-coin-split-replay-protection.md) (the split
-service) and [0016](0016-electrum-chain-backend.md) (the Electrum client). Not yet implemented.
+service) and [0016](0016-electrum-chain-backend.md) (the Electrum client). Implemented (see
+Implementation notes).
 
 ## Problem
 
@@ -67,3 +68,28 @@ design 0016) and a per-chain endpoint setting (`xbtc_electrum`).
 
 Owner, 2026-12-05: no wallet descriptor. Address lists through Electrum, with the specific-coin field as the
 main path.
+
+## Implementation notes
+
+- **The lookup** (`scan_address_electrum` in the daemon). With `xbtc_electrum` set, `POST /split/scan`
+  answers `200 {status:"done", coins, via:"electrum"}` at once; without it, `202` and a scan job as
+  before, so a caller that polls keeps working. One address per request; the web app sends them one
+  after the other and refuses more than 20 per Find. If the Electrum server cannot be reached the
+  request fails with that reason rather than starting the hour-long scan unasked; the specific-coin
+  field still works.
+- **Re-check on the node.** Each coin the server lists is accepted only if `gettxout` (mempool
+  included) finds it unspent on the node **and** its script is exactly the address's script. Its value
+  is the node's, not the server's. A coin the server invents, or one at another address, is dropped;
+  the regtest has the server list both. `prepare_input` and the classifier run again at Build, as for a
+  coin typed by hand.
+- **Fallback.** `GET /split/scan/{id}` returns `progress`, the percent from `scantxoutset status`;
+  `DELETE /split/scan/{id}` runs `scantxoutset abort` and ends the job as `cancelled`. The node runs one
+  scan at a time, so abort stops the one running.
+- **Tests.** Unit: the `listunspent` reply parsing. Regtest: the forked pair with a canned Electrum
+  server listing a pre-fork coin, a post-fork coinbase, an invented coin and a coin at another address:
+  the first two come back classified, the other two are dropped. Stock Fulcrum cannot index the forked
+  regtest chain (its BLAKE2b headers fail Fulcrum's hash check after the fork), which is why the test
+  uses a canned server; the live check against Shulcrum remains the one in the test plan. Web app: a
+  headless browser run against a mock checked the instant answer, the 20-address cap, and the
+  fallback's progress and Cancel.
+- **Not done here:** the live timing against the operator's Shulcrum. It needs a package release.

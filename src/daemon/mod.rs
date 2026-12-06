@@ -829,6 +829,9 @@ impl Daemon {
             ("GET", p) if p.starts_with("/split/scan/") => {
                 self.get_scan(&p["/split/scan/".len()..])
             }
+            ("DELETE", p) if p.starts_with("/split/scan/") => {
+                self.cancel_scan(&p["/split/scan/".len()..])
+            }
             ("POST", "/split/verify") => self.split_verify(&req.body),
             ("POST", "/split/build") => self.split_build(&req.body),
             ("POST", "/split/submit") => self.split_submit(&req.body),
@@ -1578,6 +1581,26 @@ impl Daemon {
                 json!({"error": "the Blake2b node needs a synced txindex to classify coins"}),
             );
         }
+        // Design 0033: with a BTC (Blake2b) Electrum server set, its scripthash index answers in well
+        // under a second, so the lookup is a normal request: no job, no polling. Every coin it returns
+        // is checked again on the node. The address is not logged or kept.
+        let electrum = self
+            .state
+            .lock()
+            .unwrap()
+            .settings
+            .xbtc_electrum
+            .trim()
+            .to_owned();
+        if !electrum.is_empty() {
+            return match scan_address_electrum(&electrum, &tor, &xbtc, fork_height, address) {
+                Ok(coins) => (
+                    200,
+                    json!({"status": "done", "address": address, "coins": coins, "via": "electrum"}),
+                ),
+                Err(e) => (502, json!({ "error": e })),
+            };
+        }
         // scantxoutset walks the whole (mainnet-sized) UTXO set and classify reads a tx per coin, which
         // takes minutes (#199). Run it on a background thread (#206) so the request returns at once with
         // a scan id; the GUI polls GET /split/scan/{id}. The fast checks above (address, txindex) have
@@ -1601,20 +1624,50 @@ impl Daemon {
         std::thread::spawn(move || {
             let result = scan_address(&xn, &xu, &xp, &xca, &tor, fork_height, &address);
             if let Some(job) = scans.lock().unwrap().get_mut(&id) {
-                job.done = Some(result);
+                // A cancelled job keeps its "cancelled".
+                if job.done.is_none() {
+                    job.done = Some(result);
+                }
             }
         });
         (202, json!({ "scan_id": scan_id, "status": "scanning" }))
     }
 
-    /// Poll an async coin-scan job (#206): `{status:"scanning"}` while it runs, `{status:"done", coins}`
-    /// when finished, `{status:"error", error}` on failure, or 404 for an unknown or expired id.
+    /// A connection to the BTC (Blake2b) node from the current settings, for the scan's progress and
+    /// cancel (design 0033).
+    fn xbtc_client(&self) -> Option<crate::rpc::Client> {
+        let s = &self.state.lock().unwrap().settings;
+        let tor = resolve_tor_socks(std::env::var("SWAP_TOR_SOCKS").ok(), &s.tor_socks);
+        connect_client(
+            &s.xbtc_node,
+            &s.xbtc_rpc_user,
+            &s.xbtc_rpc_pass,
+            &s.xbtc_rpc_ca,
+            &tor,
+        )
+        .ok()
+    }
+
+    /// Poll an async coin-scan job (#206): `{status:"scanning", progress}` while it runs (progress is
+    /// the percent the node reports, design 0033), `{status:"done", coins}` when finished,
+    /// `{status:"error", error}` on failure, or 404 for an unknown or expired id.
     fn get_scan(&self, scan_id: &str) -> (u16, Value) {
+        let running =
+            matches!(self.scans.lock().unwrap().get(scan_id), Some(j) if j.done.is_none());
+        // Asked outside the lock: the node may take a moment, and the scan thread writes the result.
+        let progress = running
+            .then(|| self.xbtc_client())
+            .flatten()
+            .and_then(|c| c.call("scantxoutset", json!(["status"])).ok())
+            .and_then(|v| v["progress"].as_f64());
         let jobs = self.scans.lock().unwrap();
         match jobs.get(scan_id) {
             None => (404, json!({"error": "unknown or expired scan"})),
             Some(j) => match &j.done {
-                None => (200, json!({"status": "scanning", "address": j.address})),
+                None => (
+                    200,
+                    json!({"status": "scanning", "address": j.address, "progress": progress}),
+                ),
                 Some(Ok(coins)) => (
                     200,
                     json!({"status": "done", "address": j.address, "coins": coins}),
@@ -1622,6 +1675,22 @@ impl Daemon {
                 Some(Err(e)) => (200, json!({"status": "error", "error": e})),
             },
         }
+    }
+
+    /// Cancel a running coin-scan job (design 0033): `scantxoutset abort` on the node, and the job
+    /// ends as an error "cancelled". The node runs one scan at a time, so this is the one running.
+    fn cancel_scan(&self, scan_id: &str) -> (u16, Value) {
+        if !matches!(self.scans.lock().unwrap().get(scan_id), Some(j) if j.done.is_none()) {
+            return (404, json!({"error": "no running scan with that id"}));
+        }
+        let aborted = self
+            .xbtc_client()
+            .and_then(|c| c.call("scantxoutset", json!(["abort"])).ok())
+            .is_some_and(|v| v == json!(true));
+        if let Some(j) = self.scans.lock().unwrap().get_mut(scan_id) {
+            j.done = Some(Err("cancelled".to_owned()));
+        }
+        (200, json!({ "cancelled": true, "aborted": aborted }))
     }
 
     /// Coin-split service (P5): build the UNSIGNED separating PSBT for the lent-marker move. Body
@@ -3170,6 +3239,81 @@ fn scan_address(
     Ok(coins)
 }
 
+/// The `(txid, vout)` of each coin in an Electrum `blockchain.scripthash.listunspent` reply (design
+/// 0033); malformed entries are skipped.
+fn parse_listunspent(reply: &Value) -> Vec<(String, u32)> {
+    reply
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|u| {
+            let txid = u["tx_hash"].as_str()?;
+            let vout = u32::try_from(u["tx_pos"].as_u64()?).ok()?;
+            (txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| (txid.to_ascii_lowercase(), vout))
+        })
+        .collect()
+}
+
+/// Design 0033: an address's coins through the BTC (Blake2b) Electrum server at `endpoint`
+/// (`host:port`, through `tor` for an onion), each checked again on the node: it must be unspent there
+/// (`gettxout`, mempool included) and pay exactly this address's script, so a stale or lying server
+/// can hide a coin but never add one. Value from the node; classified as `scan_address` does.
+fn scan_address_electrum(
+    endpoint: &str,
+    tor: &str,
+    xbtc: &crate::rpc::Client,
+    fork_height: u32,
+    address: &str,
+) -> Result<Vec<Value>, String> {
+    let script = address
+        .parse::<bitcoin::Address<_>>()
+        .map_err(|_| "not a valid address".to_owned())?
+        .assume_checked()
+        .script_pubkey();
+    let (host, port) = endpoint
+        .rsplit_once(':')
+        .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
+        .ok_or_else(|| "the BTC (Blake2b) Electrum endpoint is not host:port".to_owned())?;
+    let socks = endpoint.contains(".onion").then_some(tor);
+    let client = crate::electrum::ElectrumClient::connect(host, port, socks)
+        .map_err(|e| format!("BTC (Blake2b) Electrum server: {e:?}"))?;
+    let reply = client
+        .call(
+            "blockchain.scripthash.listunspent",
+            json!([crate::electrum::scripthash(&script)]),
+        )
+        .map_err(|e| format!("BTC (Blake2b) Electrum server: {e:?}"))?;
+    let src = crate::split::NodeTxSource::new(xbtc).map_err(|e| e.to_string())?;
+    let want = script.to_hex_string();
+    let mut coins = Vec::new();
+    for (txid, vout) in parse_listunspent(&reply) {
+        let utxo = xbtc
+            .call("gettxout", json!([txid, vout, true]))
+            .map_err(|e| format!("Blake2b node: {e:?}"))?;
+        if utxo.is_null() || utxo["scriptPubKey"]["hex"].as_str() != Some(want.as_str()) {
+            continue;
+        }
+        let value_sat = utxo["value"]
+            .as_f64()
+            .map(|b| (b * 1e8).round() as u64)
+            .unwrap_or(0);
+        let Ok(kind) =
+            crate::split::classify(&src, fork_height, &txid, crate::split::DEFAULT_MAX_LOOKUPS)
+        else {
+            continue;
+        };
+        coins.push(json!({
+            "txid": txid,
+            "vout": vout,
+            "value_sat": value_sat,
+            "kind": match kind { crate::split::CoinKind::ShaCoin => "sha_coin", _ => "blake2b_coin" },
+            "needs_split": kind.needs_split(),
+        }));
+    }
+    Ok(coins)
+}
+
 /// Seconds since the Unix epoch (for marker-reservation timestamps).
 /// #257: a cheap up-front shape check for a per-trade claim/refund destination. The full network
 /// check happens at swap start (the node's `script_for`), but a silent-payment address can never be a
@@ -3404,12 +3548,31 @@ fn serve_guard(bind: &str, has_basic_auth: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_is_loopback, dest_shape_error, engine_call_on, resolve_tor_socks, serve_guard,
-        Dispatch, EngineCmd, ENGINE_CALL_TIMEOUT,
+        bind_is_loopback, dest_shape_error, engine_call_on, parse_listunspent, resolve_tor_socks,
+        serve_guard, Dispatch, EngineCmd, ENGINE_CALL_TIMEOUT,
     };
+    use serde_json::json;
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    #[test]
+    fn an_electrum_listunspent_reply_gives_its_coins() {
+        let t = "ab".repeat(32);
+        let reply = json!([
+            {"tx_hash": t, "tx_pos": 1, "value": 5000, "height": 120},
+            {"tx_hash": t.to_uppercase(), "tx_pos": 0, "value": 7, "height": 0},
+            {"tx_hash": "nothex", "tx_pos": 0},
+            {"tx_hash": t, "tx_pos": -1},
+            {"tx_pos": 2}
+        ]);
+        assert_eq!(
+            parse_listunspent(&reply),
+            vec![(t.clone(), 1), (t.clone(), 0)],
+            "coins in the mempool count; malformed entries are skipped"
+        );
+        assert!(parse_listunspent(&json!(null)).is_empty());
+    }
 
     #[test]
     fn dest_shape_error_catches_silent_payment_forms_case_and_hrp_insensitively() {
