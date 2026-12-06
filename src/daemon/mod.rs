@@ -1627,7 +1627,7 @@ impl Daemon {
     /// Coin-split service (P5): build the UNSIGNED separating PSBT for the lent-marker move. Body
     /// `{"sha_coins":[{"txid","vout"}...],"dest":"<Blake2b address>"}`. Reserves a marker (auto-scanning
     /// the swap wallet's Blake2b-Coins when the pool is empty), builds the PSBT with the user's
-    /// SHA-Coin(s) + our lent marker, persists the exact transaction as a job, and returns it to sign.
+    /// SHA-Coin(s) + our marker (consumed into the fee, design 0035), persists the exact transaction as a job, and returns it to sign.
     /// We co-sign the marker only at `/split/submit`, after checking the signed tx is the one we built.
     fn split_build(&self, body: &[u8]) -> (u16, Value) {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
@@ -1992,7 +1992,7 @@ impl Daemon {
     /// `{"job_id":"...","psbt":"<base64>"}`. Validates the signed transaction is byte-for-byte the one we
     /// built for this job and that the user's inputs use an ALL-family sighash (never ANYONECANPAY), then
     /// co-signs ONLY the marker on the ORIGINAL base64 (so a 0x21 sighash byte is not rewritten),
-    /// finalizes and broadcasts, and taints the recovered-marker change so it is never lent again.
+    /// finalizes and broadcasts. The marker is consumed into the network fee (design 0035).
     /// `POST /split/check-address {address, role}`: is this a usable address for the Split tab, so the
     /// field can turn green or red while the user types. `role` is `source` (the BTC (SHA256) address
     /// to look up) or `dest` (the BTC (Blake2b) destination, which must not be the service's own fee
