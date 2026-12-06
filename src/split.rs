@@ -1017,6 +1017,16 @@ impl MarkerPool {
         self.reserved.remove(job_id).map(|(m, _)| m)
     }
 
+    /// Drop every lendable marker that is no longer among the wallet's unspent coins (`unspent`, the
+    /// whole `listunspent`), so a marker spent outside a split (swept, or spent by swap funding) stops
+    /// being counted and lent. Reserved markers are left to their job. Returns how many were dropped.
+    pub fn retain_unspent(&mut self, unspent: &HashSet<(String, u32)>) -> usize {
+        let before = self.available.len();
+        self.available
+            .retain(|m| unspent.contains(&(m.txid.clone(), m.vout)));
+        before - self.available.len()
+    }
+
     pub fn available_count(&self) -> usize {
         self.available
             .iter()
@@ -2154,5 +2164,24 @@ mod tests {
             value_sat: 9_000,
         };
         assert_eq!(st.pool.add_marker(recycled), Err(TaintedChange));
+    }
+
+    #[test]
+    fn a_marker_spent_outside_a_split_leaves_the_pool() {
+        let mut pool = MarkerPool::default();
+        pool.add_marker(marker_of(1, 50_000)).unwrap();
+        pool.add_marker(marker_of(2, 50_000)).unwrap();
+        pool.add_marker(marker_of(3, 1_000)).unwrap();
+        pool.reserve("job", 0).unwrap(); // the smallest, marker 3
+                                         // Marker 2 was swept out of the wallet; marker 3 is held by a job and not listed as free.
+        let unspent: HashSet<(String, u32)> = [(format!("{:064x}", 1), 0)].into_iter().collect();
+        assert_eq!(pool.retain_unspent(&unspent), 1);
+        assert_eq!(pool.available_count(), 1);
+        assert!(pool.holds(&format!("{:064x}", 1), 0));
+        assert!(!pool.holds(&format!("{:064x}", 2), 0));
+        assert!(
+            pool.holds(&format!("{:064x}", 3), 0),
+            "a reserved marker stays with its job"
+        );
     }
 }

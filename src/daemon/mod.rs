@@ -2222,9 +2222,16 @@ impl Daemon {
     /// submit. A coin is a marker when it is a Blake2b-Coin and absent on the SHA256 chain. Call only
     /// after `require_txindex` on `btc`.
     fn refresh_markers(&self, wallet: &Client, xbtc: &Client, btc: &Client, fork_height: u32) {
+        // A failed `listunspent` must not empty the pool: skip the whole scan and try again next time.
+        let Some(unspent) = try_list_unspent(wallet) else {
+            return;
+        };
         let mut candidates: Vec<(String, u32, u64)> = {
-            let st = self.split.lock().unwrap();
-            list_unspent(wallet)
+            let mut st = self.split.lock().unwrap();
+            let held: std::collections::HashSet<(String, u32)> =
+                unspent.iter().map(|(t, v, _)| (t.clone(), *v)).collect();
+            st.pool.retain_unspent(&held);
+            unspent
                 .into_iter()
                 .filter(|(t, v, sat)| st.marker_candidate(t, *v, *sat))
                 .collect()
@@ -3089,20 +3096,26 @@ fn net_of(rpc: &Client) -> Result<bitcoin::Network, String> {
 
 /// A wallet's unspent outputs as (txid, vout, value_sat).
 fn list_unspent(wallet: &Client) -> Vec<(String, u32, u64)> {
-    wallet
-        .call("listunspent", json!([1]))
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|u| {
-            Some((
-                u["txid"].as_str()?.to_owned(),
-                u["vout"].as_u64()? as u32,
-                (u["amount"].as_f64()? * 1e8).round() as u64,
-            ))
-        })
-        .collect()
+    try_list_unspent(wallet).unwrap_or_default()
+}
+
+/// The wallet's confirmed unspent coins, or `None` when the node could not be asked (so a caller can
+/// tell "no coins" from "no answer").
+fn try_list_unspent(wallet: &Client) -> Option<Vec<(String, u32, u64)>> {
+    let listed = wallet.call("listunspent", json!([1])).ok()?;
+    Some(
+        listed
+            .as_array()?
+            .iter()
+            .filter_map(|u| {
+                Some((
+                    u["txid"].as_str()?.to_owned(),
+                    u["vout"].as_u64()? as u32,
+                    (u["amount"].as_f64()? * 1e8).round() as u64,
+                ))
+            })
+            .collect(),
+    )
 }
 
 /// The `getrawchangeaddress`/`getnewaddress` address-type matching the wallet's own active change
