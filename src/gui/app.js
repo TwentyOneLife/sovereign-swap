@@ -1228,6 +1228,13 @@ async function fillSwapDetail(id, box) {
     // Once the secret is on chain the swap settles by claims, so the refund countdown no longer
     // applies; hiding it avoids the "refund available" text looking like a refund is happening (#275).
     (c.refund_in_blocks != null && !s.secret_revealed ? `<p class="muted">Refund available in ${Math.max(0, c.refund_in_blocks)} blocks (if it stalls).</p>` : "") +
+    // Design 0036: our lock has waited a quarter of its window. A hot funding wallet raises the fee by
+    // itself; a lock your own wallet signed or funded has to be raised there.
+    (s.lock_slow
+      ? `<div class="warn">Your lock has waited for a block for a quarter of the time this swap allows. ` +
+        `If the swap's own funding wallet signed it, the fee is raised automatically. If you signed or funded it in ` +
+        `your own wallet, raise its fee there now (in Sparrow: right-click the transaction, Increase Fee).</div>`
+      : "") +
     `<p class="muted">Funds are safe: this ends claimed or refunded, always.</p>` +
     // E2 (design 0017): when funding is parked for the user, show the PSBT handoff.
     (s.pending_lock_psbt

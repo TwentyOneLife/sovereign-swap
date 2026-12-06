@@ -910,6 +910,60 @@ impl ChainNode {
         ))
     }
 
+    /// A replacement of our unconfirmed lock `original` at `fee_rate_sat_vb` (design 0036), signed by
+    /// this chain's own signer, or `None` when there is none to give: output-only funding (the user's
+    /// own wallet funded it), an interactive signer (the user would have to sign again), or a
+    /// replacement that is not fee-only ([`fee_only_change_index`], checked before and after signing,
+    /// and the output paying for it must be the funding wallet's own change). Nothing is broadcast.
+    pub fn bump_lock(
+        &self,
+        original: &Transaction,
+        fee_rate_sat_vb: u64,
+    ) -> Result<Option<Transaction>, NodeError> {
+        if self.output_only {
+            return Ok(None);
+        }
+        let bumped = self.wallet.call(
+            "psbtbumpfee",
+            json!([
+                original.compute_txid().to_string(),
+                { "fee_rate": fee_rate_sat_vb }
+            ]),
+        )?;
+        let psbt = bumped["psbt"]
+            .as_str()
+            .ok_or_else(|| NodeError::Unexpected("psbtbumpfee returned no psbt".into()))?;
+        let unsigned = Psbt::from_str(psbt)
+            .map_err(|e| NodeError::Unexpected(format!("psbtbumpfee psbt: {e}")))?
+            .unsigned_tx;
+        let Some(change) = fee_only_change_index(original, &unsigned) else {
+            return Ok(None);
+        };
+        // The output paying the extra fee must be our own change, never the HTLC or a fee output.
+        let ours = Address::from_script(&unsigned.output[change].script_pubkey, self.network)
+            .ok()
+            .and_then(|a| {
+                self.wallet
+                    .call("getaddressinfo", json!([a.to_string()]))
+                    .ok()
+            })
+            .is_some_and(|info| info["ismine"] == true);
+        if !ours {
+            return Ok(None);
+        }
+        let signed = match self.signer.sign(psbt) {
+            Ok(s) => s,
+            Err(NodeError::AwaitingSignature { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let done = self.rpc.call("finalizepsbt", json!([signed]))?;
+        if done["complete"] != true {
+            return Ok(None);
+        }
+        let tx: Transaction = parse(&done["hex"])?;
+        Ok((fee_only_change_index(original, &tx) == Some(change)).then_some(tx))
+    }
+
     /// The node's minimum relay rate (`mempoolminfee`) in sat/vB, rounded up; `None` if it cannot be
     /// read. A lock under it would not even enter the mempool (design 0036).
     pub fn mempool_min_fee_sat_vb(&self) -> Option<u64> {
@@ -1283,6 +1337,36 @@ impl ChainBackend for ChainNode {
     }
 }
 
+/// If `replacement` only raises the fee of the lock `original` (design 0036), the index of the one
+/// output that pays for it; else `None`. Exactly the same inputs (no added input could slip past the
+/// replay guard or change a silent-payment fee output), the same outputs in the same order with the
+/// same scripts, every value unchanged except exactly one that is smaller. The caller must also check
+/// that this output is our own change: a smaller HTLC or fee output is never acceptable.
+pub fn fee_only_change_index(original: &Transaction, replacement: &Transaction) -> Option<usize> {
+    let ins = |t: &Transaction| -> HashSet<OutPoint> {
+        t.input.iter().map(|i| i.previous_output).collect()
+    };
+    if original.input.len() != replacement.input.len() || ins(original) != ins(replacement) {
+        return None;
+    }
+    if original.output.len() != replacement.output.len() {
+        return None;
+    }
+    let mut reduced = None;
+    for (i, (a, b)) in original.output.iter().zip(&replacement.output).enumerate() {
+        if a.script_pubkey != b.script_pubkey || b.value > a.value {
+            return None;
+        }
+        if b.value < a.value {
+            if reduced.is_some() {
+                return None;
+            }
+            reduced = Some(i);
+        }
+    }
+    reduced
+}
+
 /// The vout of the output of `decodepsbt`'s transaction whose scriptPubKey is `spk_hex`, if any.
 fn find_vout(tx: &Value, spk_hex: &str) -> Option<u32> {
     tx["vout"].as_array()?.iter().find_map(|o| {
@@ -1373,5 +1457,73 @@ mod fee_dest_tests {
         // A swapped assignment is rejected, and the message names the chain it was configured as.
         assert!(pow_mismatch(&blake2b, "btc").unwrap().contains("btc"));
         assert!(pow_mismatch(&sha256d, "xbtc").unwrap().contains("xbtc"));
+    }
+}
+
+#[cfg(test)]
+mod bump_tests {
+    use super::fee_only_change_index;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version;
+    use bitcoin::{
+        absolute, Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+    };
+
+    fn input(n: u8) -> TxIn {
+        TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array([n; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }
+    }
+    fn output(n: u8, sat: u64) -> TxOut {
+        TxOut {
+            value: Amount::from_sat(sat),
+            script_pubkey: ScriptBuf::from(vec![0x51, n]),
+        }
+    }
+    fn tx(ins: &[u8], outs: &[(u8, u64)]) -> Transaction {
+        Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: ins.iter().map(|&n| input(n)).collect(),
+            output: outs.iter().map(|&(n, v)| output(n, v)).collect(),
+        }
+    }
+
+    #[test]
+    fn a_fee_only_replacement_lowers_exactly_one_output() {
+        // HTLC (1), service fee (2), change (3).
+        let orig = tx(&[7, 8], &[(1, 100_000), (2, 500), (3, 40_000)]);
+        let f = |t: Transaction| fee_only_change_index(&orig, &t);
+        assert_eq!(
+            f(tx(&[8, 7], &[(1, 100_000), (2, 500), (3, 39_000)])),
+            Some(2)
+        );
+        // Which output is lowered is reported, so the caller can refuse anything but its change.
+        assert_eq!(
+            f(tx(&[7, 8], &[(1, 99_000), (2, 500), (3, 40_000)])),
+            Some(0)
+        );
+        // An added input could bypass the replay guard: refused.
+        assert_eq!(
+            f(tx(&[7, 8, 9], &[(1, 100_000), (2, 500), (3, 39_000)])),
+            None
+        );
+        // A different input, even with the same count: refused.
+        assert_eq!(f(tx(&[7, 9], &[(1, 100_000), (2, 500), (3, 39_000)])), None);
+        // A changed script, an added output, a raised value, two lowered, or none: refused.
+        assert_eq!(f(tx(&[7, 8], &[(1, 100_000), (4, 500), (3, 39_000)])), None);
+        assert_eq!(
+            f(tx(&[7, 8], &[(1, 100_000), (2, 500), (3, 39_000), (5, 1)])),
+            None
+        );
+        assert_eq!(f(tx(&[7, 8], &[(1, 100_000), (2, 500), (3, 41_000)])), None);
+        assert_eq!(f(tx(&[7, 8], &[(1, 100_000), (2, 400), (3, 39_000)])), None);
+        assert_eq!(f(orig.clone()), None);
     }
 }

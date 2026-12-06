@@ -1,8 +1,9 @@
 # 0036 Swap lock fee: estimate it, raise a stuck lock, warn before the timelock
 
 Status: design, decided 2026-12-05. Builds on [0015](0015-safe-swap-lifecycle.md) (the swap lifecycle)
-and [0017](0017-user-held-signing-psbt-handoff.md) (interactive funding). Steps 1 and 4 are implemented;
-steps 2 and 3 (the bump and the warning) are not yet.
+and [0017](0017-user-held-signing-psbt-handoff.md) (interactive funding). Steps 1, 3 and 4 are implemented,
+and step 2 for a lock the engine's own signer signs; the parked bump for cold and interactive funding is
+not yet.
 
 ## Problem
 
@@ -85,3 +86,22 @@ blocks, the warning at a quarter of the window.
   records and when the wallet or the user's own wallet chose it). The swap detail returns the rate, the
   fee (the rate times the signed lock's vsize, within a few sats of what the wallet paid) and the chain's
   2-block estimate now; the web app shows them in "What this swap costs you".
+- **Step 2, the bump** (`Engine::tend_own_lock`, `ChainNode::bump_lock`). Each tick, while our stored
+  lock waits unconfirmed: the height it was first seen is kept; after 3 blocks from then (or from the
+  last raise), or once the 2-block estimate passes its rate, it is replaced at a quarter more (at least
+  1 sat/vB more, at least the estimate, never past the cap), at most once per block. The replacement
+  is built with `psbtbumpfee` and accepted only if it is fee-only: exactly the same inputs (the help text
+  says it may add inputs, and an added input would bypass the replay guard, `minconf` and a
+  silent-payment fee's derivation), the same outputs and scripts, exactly one value lower, and that
+  output the funding wallet's own change, checked again after signing. It is signed through the chain's
+  signer (`sign`, not the silent-payment path: the inputs are unchanged, so the fee output and its proof
+  stay valid; the proof binds the inputs, not the txid), stored before it is broadcast, and a failure
+  is logged without failing the tick. Once a version confirms, the record follows it.
+- **Not for cold and interactive funding yet.** Their signer parks instead of signing, so `bump_lock`
+  returns nothing and the lock gets the warning. Parking the bump for the user goes back through the
+  signed-lock submit path, which is left for a change reviewed with the owner. Output-only funding was
+  never ours to bump.
+- **Step 3, the warning.** `lock_slow` on the record, set while the lock waits a quarter of our side's
+  lock blocks, returned in the swap detail and shown as a warning that says what to do: nothing for a
+  hot wallet, raise the fee in the user's own wallet otherwise. The operator's watcher can read the same
+  field; wiring it there is an infra change.
