@@ -93,7 +93,9 @@ blocks, the warning at a quarter of the window.
   is built with `psbtbumpfee` and accepted only if it is fee-only: exactly the same inputs (the help text
   says it may add inputs, and an added input would bypass the replay guard, `minconf` and a
   silent-payment fee's derivation), the same outputs and scripts, exactly one value lower, and that
-  output the funding wallet's own change, checked again after signing. It is signed through the chain's
+  output the funding wallet's own change, checked again after signing. Outputs are matched by script,
+  not position: `psbtbumpfee` may reorder them (found by CI), so the HTLC can move to another vout,
+  which is harmless because the lock is found by its script. It is signed through the chain's
   signer (`sign`, not the silent-payment path: the inputs are unchanged, so the fee output and its proof
   stay valid; the proof binds the inputs, not the txid), stored before it is broadcast, and a failure
   is logged without failing the tick. Once a version confirms, the record follows it.
@@ -105,3 +107,8 @@ blocks, the warning at a quarter of the window.
   lock blocks, returned in the swap detail and shown as a warning that says what to do: nothing for a
   hot wallet, raise the fee in the user's own wallet otherwise. The operator's watcher can read the same
   field; wiring it there is an infra change.
+- **The view after a raise.** The node wallet keeps listing the replaced lock, unconfirmed, until the
+  replacement confirms. The node's lock view now prefers a confirmed entry, then one in the mempool,
+  then any other, so it follows the replacement. It never hides an entry, because a just-mined one can
+  leave the mempool before the wallet counts its block. An Electrum backend reads the server's view
+  and needs no such rule.

@@ -1252,10 +1252,30 @@ impl ChainBackend for ChainNode {
             .iter()
             .filter(|e| e["category"] == "receive" && e["address"] == address.as_str() && live(e))
             .collect();
-        let exact = receives.iter().find(|e| {
-            Amount::from_btc(e["amount"].as_f64().unwrap_or_default()).ok() == Some(amount)
-        });
-        let Some(entry) = exact.or(receives.first()) else {
+        // A lock replaced by a fee raise (design 0036) stays listed, unconfirmed, until its replacement
+        // confirms. So prefer a confirmed entry, then one in the mempool, then any other: never hide
+        // an entry (a just-mined one can be out of the mempool before the wallet counts its block).
+        let rank = |e: &Value| match e["confirmations"].as_i64().unwrap_or(0) {
+            c if c > 0 => 2,
+            _ if e["txid"]
+                .as_str()
+                .is_some_and(|t| self.rpc.call("getmempoolentry", json!([t])).is_ok()) =>
+            {
+                1
+            }
+            _ => 0,
+        };
+        let exact: Vec<&Value> = receives
+            .iter()
+            .copied()
+            .filter(|e| {
+                Amount::from_btc(e["amount"].as_f64().unwrap_or_default()).ok() == Some(amount)
+            })
+            .collect();
+        let amount_ok = !exact.is_empty();
+        let cands = if amount_ok { exact } else { receives };
+        // The first of the best rank (max_by_key keeps the last, hence rev).
+        let Some(entry) = cands.into_iter().rev().max_by_key(|e| rank(e)) else {
             return Ok(None);
         };
         let outpoint = OutPoint {
@@ -1302,7 +1322,7 @@ impl ChainBackend for ChainNode {
         Ok(Some(LockView {
             outpoint,
             value,
-            amount_ok: exact.is_some(),
+            amount_ok,
             confirmed_height,
             spend,
             // The node does not know a swap's fee terms; the engine sets the counterparty lock's
@@ -1337,11 +1357,12 @@ impl ChainBackend for ChainNode {
     }
 }
 
-/// If `replacement` only raises the fee of the lock `original` (design 0036), the index of the one
-/// output that pays for it; else `None`. Exactly the same inputs (no added input could slip past the
-/// replay guard or change a silent-payment fee output), the same outputs in the same order with the
-/// same scripts, every value unchanged except exactly one that is smaller. The caller must also check
-/// that this output is our own change: a smaller HTLC or fee output is never acceptable.
+/// If `replacement` only raises the fee of the lock `original` (design 0036), the index in
+/// `replacement` of the one output that pays for it; else `None`. Exactly the same inputs (no added
+/// input could slip past the replay guard or change a silent-payment fee output), and the same outputs
+/// with the same scripts, every value unchanged except exactly one that is smaller. Matched by script,
+/// not position: `psbtbumpfee` may reorder the outputs. The caller must also check that the lowered
+/// output is our own change: a smaller HTLC or fee output is never acceptable.
 pub fn fee_only_change_index(original: &Transaction, replacement: &Transaction) -> Option<usize> {
     let ins = |t: &Transaction| -> HashSet<OutPoint> {
         t.input.iter().map(|i| i.previous_output).collect()
@@ -1352,19 +1373,23 @@ pub fn fee_only_change_index(original: &Transaction, replacement: &Transaction) 
     if original.output.len() != replacement.output.len() {
         return None;
     }
-    let mut reduced = None;
-    for (i, (a, b)) in original.output.iter().zip(&replacement.output).enumerate() {
-        if a.script_pubkey != b.script_pubkey || b.value > a.value {
-            return None;
-        }
-        if b.value < a.value {
-            if reduced.is_some() {
-                return None;
-            }
-            reduced = Some(i);
+    let mut free: Vec<bool> = vec![true; replacement.output.len()];
+    let mut take = |pred: &dyn Fn(&bitcoin::TxOut) -> bool| -> Option<usize> {
+        let i = (0..replacement.output.len()).find(|&i| free[i] && pred(&replacement.output[i]))?;
+        free[i] = false;
+        Some(i)
+    };
+    // Every unchanged output first, then at most one that is lower.
+    let mut rest = Vec::new();
+    for a in &original.output {
+        if take(&|b| b == a).is_none() {
+            rest.push(a);
         }
     }
-    reduced
+    match rest.as_slice() {
+        [a] => take(&|b| b.script_pubkey == a.script_pubkey && b.value < a.value),
+        _ => None,
+    }
 }
 
 /// The vout of the output of `decodepsbt`'s transaction whose scriptPubKey is `spk_hex`, if any.
@@ -1503,6 +1528,11 @@ mod bump_tests {
         assert_eq!(
             f(tx(&[8, 7], &[(1, 100_000), (2, 500), (3, 39_000)])),
             Some(2)
+        );
+        // Reordered, as psbtbumpfee may: the index is the replacement's.
+        assert_eq!(
+            f(tx(&[7, 8], &[(3, 39_000), (1, 100_000), (2, 500)])),
+            Some(0)
         );
         // Which output is lowered is reported, so the caller can refuse anything but its change.
         assert_eq!(
