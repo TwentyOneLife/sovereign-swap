@@ -449,20 +449,26 @@ impl Daemon {
         // E1 (design 0016): when a chain has an Electrum endpoint configured, point its chain-data
         // reads and broadcasts at that server instead of the funding node's RPC. Empty leaves the
         // engine reading from the node, exactly as before. Funding and signing still use the node.
-        for (chain, endpoint) in [
-            (crate::swap::Chain::Btc, settings.btc_electrum.trim()),
-            (crate::swap::Chain::Xbtc, settings.xbtc_electrum.trim()),
+        // An ssl:// endpoint is verified against that chain's node Root CA (design 0016, Transport).
+        for (chain, endpoint, ca) in [
+            (
+                crate::swap::Chain::Btc,
+                settings.btc_electrum.trim(),
+                settings.btc_rpc_ca.as_str(),
+            ),
+            (
+                crate::swap::Chain::Xbtc,
+                settings.xbtc_electrum.trim(),
+                settings.xbtc_rpc_ca.as_str(),
+            ),
         ] {
             if endpoint.is_empty() {
                 continue;
             }
-            let (host, port) = endpoint
-                .rsplit_once(':')
-                .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
-                .ok_or_else(|| format!("{chain:?} electrum endpoint not host:port: {endpoint}"))?;
-            let socks = endpoint.contains(".onion").then(|| tor_socks.to_owned());
+            let parsed = crate::electrum::parse_endpoint(endpoint)
+                .map_err(|e| format!("{chain:?} electrum: {e}"))?;
             let network = engine.node(chain).network();
-            let backend = ElectrumBackend::connect(host, port, socks.as_deref(), network)
+            let backend = ElectrumBackend::open(&parsed, &tor_socks, Some(ca), network)
                 .map_err(|e| format!("{chain:?} electrum {endpoint}: {e:?}"))?;
             engine.set_read_backend(chain, Box::new(backend));
         }
@@ -1590,7 +1596,7 @@ impl Daemon {
             split_lookup_electrum(&st.settings).to_owned()
         };
         if !electrum.is_empty() {
-            return match scan_address_electrum(&electrum, &tor, &xbtc, fork_height, address) {
+            return match scan_address_electrum(&electrum, &tor, &xca, &xbtc, fork_height, address) {
                 Ok(coins) => (
                     200,
                     json!({"status": "done", "address": address, "coins": coins, "via": "electrum"}),
@@ -3277,12 +3283,14 @@ fn parse_listunspent(reply: &Value) -> Vec<(String, u32)> {
 }
 
 /// Design 0033: an address's coins through the BTC (Blake2b) Electrum server at `endpoint`
-/// (`host:port`, through `tor` for an onion), each checked again on the node: it must be unspent there
+/// (`host:port` or `ssl://host:port`, through `tor` for an onion, an ssl:// LAN server verified
+/// against `ca`, the node's Root CA), each checked again on the node: it must be unspent there
 /// (`gettxout`, mempool included) and pay exactly this address's script, so a stale or lying server
 /// can hide a coin but never add one. Value from the node; classified as `scan_address` does.
 fn scan_address_electrum(
     endpoint: &str,
     tor: &str,
+    ca: &str,
     xbtc: &crate::rpc::Client,
     fork_height: u32,
     address: &str,
@@ -3293,14 +3301,10 @@ fn scan_address_electrum(
         .map_err(|_| (422, "not a valid address".to_owned()))?
         .assume_checked()
         .script_pubkey();
-    let (host, port) = endpoint
-        .rsplit_once(':')
-        .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
-        .ok_or_else(|| {
-            gateway("the BTC (Blake2b) Electrum endpoint is not host:port".to_owned())
-        })?;
-    let socks = endpoint.contains(".onion").then_some(tor);
-    let client = crate::electrum::ElectrumClient::connect(host, port, socks)
+    let parsed = crate::electrum::parse_endpoint(endpoint)
+        .map_err(|e| gateway(format!("BTC (Blake2b) Electrum setting: {e}")))?;
+    // On the LAN an ssl:// server is verified against the BTC (Blake2b) node's Root CA.
+    let client = crate::electrum::ElectrumClient::open(&parsed, tor, Some(ca))
         .map_err(|e| gateway(format!("BTC (Blake2b) Electrum server: {e:?}")))?;
     let reply = client
         .call(
