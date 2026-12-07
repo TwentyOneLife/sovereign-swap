@@ -1,0 +1,126 @@
+# 0037 Split: a scoped token and public limits for a hosted front
+
+Status: proposed 2026-12-07. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
+[0033](0033-split-address-lookup-through-electrum.md) (the Electrum lookup) and
+[0035](0035-split-consumed-marker-or-cpfp.md) (the consumed marker). Off by default: a daemon that does
+not opt in behaves exactly as today.
+
+## Problem
+
+An operator who offers the coin split to the public puts a web front in front of the daemon. Today the
+daemon has one API token, and it opens everything: offers, swaps, the funding wallet, the event stream.
+A front that holds that token is one bug away from the operator's wallet, so an allowlist in the front
+is not enough on its own. The daemon itself has to know which caller is public and refuse the rest.
+
+A public split also changes the cost of abuse. Today a Build reserves one marker for an hour, which is
+fine for a few known users. Public requests cost nothing, so about as many anonymous Builds as there are
+markers empty the pool, and every honest user then sees "no marker". The address lookup can do the same
+to the node: without an Electrum server it falls back to `scantxoutset`, which walks the whole UTXO set,
+one at a time, for up to an hour.
+
+Limits by IP address do not work here. Over an onion every visitor arrives from the local Tor daemon, so
+an IP limit sees one client, and a global per-minute limit lets one abuser lock everyone out. The limits
+below are per job, per pool and by work.
+
+## Decision 1: a second token, accepted only on the split surface
+
+- **Opt-in by setting.** `SWAP_SPLIT_TOKEN_FILE` names a file. When set, the daemon loads the split token
+  from it, or creates one (32 random bytes, hex, mode 0600) if the file does not exist. When unset, there
+  is no split token and nothing below applies. The daemon refuses to start if the split token equals the
+  operator token.
+- **Who is calling.** Authorization returns a scope: `Operator`, `Split` or none. Both tokens are compared
+  in constant time on every request, so the scope cannot be learned from timing.
+- **The split surface,** re-derived from the Split tab's calls in `src/gui/app.js` when this is built:
+  `POST /split/classify`, `/split/scan`, `/split/check-address`, `/split/build`, `/split/submit`,
+  `/split/cancel`, `/split/verify`; `GET` and `DELETE /split/scan/{id}`; the stateless PSBT helpers
+  `POST /psbt/ur` and `/psbt/from-ur`; and `GET /split/status` (Decision 2).
+- **Everything else is 403 for the split token.** That includes the routes handled before the API
+  router: the event stream (`/events`) and the page and its assets. It also includes `/status` (it
+  reports the operator's offers, funding and both chains) and `POST /split/markers` (it rescans the
+  funding wallet into the pool).
+- **The operator token is unchanged.** It reaches everything it reaches today, including every route
+  above.
+
+## Decision 2: `GET /split/status`
+
+The Split tab's chain card reads `/status`, which the split token may not see. A small read-only route
+gives it what it needs and nothing more: both chain tips (height, and whether the node answers), the
+number of markers a public Build could reserve now, whether the address lookup is available, and the
+current proof-of-work difficulty (Decision 6). Both scopes may call it.
+
+## Decision 3: jobs and scans carry the scope that made them
+
+- Every split job and every coin scan records the scope that created it. A split-scope request for a job
+  or scan made by the operator gets 404, as if it did not exist: `GET` and `DELETE /split/scan/{id}`,
+  `/split/cancel` and `/split/submit`. The operator may act on both.
+- Job ids made under the split scope are 128 bits and fail closed: if the random source cannot be read,
+  the Build fails rather than issue a predictable id. (Today's 64-bit id ignores a read error, which
+  would give every job the same id.)
+- `scantxoutset status` and `abort` are node-wide, so a split-scope request never makes them (see
+  Decision 5).
+
+## Decision 4: a short reservation and a cap for public Builds
+
+- **Short reservation.** A Build under the split token reserves its marker for 15 minutes
+  (`SPLIT_PUBLIC_RESERVATION_SECS`), not the hour an operator Build gets. A failed Submit inside the
+  window keeps the reservation, so a user who pastes the wrong PSBT can try again. Cancel releases it at
+  once.
+- **A cap.** Public reservations may hold at most half of the lendable pool (available plus reserved,
+  rounded down, at least one). Above the cap a public Build gets 503 with a "busy, try again in a few
+  minutes" message, and the operator can still build.
+- **State stays compatible.** The pool is persisted. The reservation map keeps its type; the public
+  jobs are a new field with a serde default, and the expiry path takes both timeouts. Every place that
+  expires reservations gets the public timeout. A test loads a state file written before this change.
+
+## Decision 5: the lookup under the split token is Electrum only
+
+With the split token the address lookup uses only the Electrum server (`split_electrum`, else
+`xbtc_electrum`, design 0033). If none is set, the lookup answers 503 "lookup unavailable, enter your
+coins as txid:vout" and never falls back to `scantxoutset`. A split-scope scan therefore never creates an
+async node scan, and `GET`/`DELETE /split/scan/{id}` have nothing of the split scope's to act on.
+
+Each lookup still costs the node a few calls per coin (classify reads each coin's transaction), bounded by
+the coin cap, so it sits under the same proof of work as Build.
+
+## Decision 6: proof of work on the public calls that cost work
+
+- **Which calls.** Under the split token: `/split/scan`, `/split/classify` and `/split/build`. The operator
+  token is exempt, and so are the cheap calls (status, submit, cancel, verify, the PSBT helpers).
+- **The stamp.** A header `X-Split-Pow: <unix seconds>:<nonce>`. It is valid when SHA-256 over
+  `sovereign-swap split pow v1`, the method and path, the timestamp, the nonce and the SHA-256 of the body
+  has at least `D` leading zero bits; the timestamp is within two minutes of the daemon's clock; and the
+  stamp has not been seen in the last four minutes. Binding the body means a stamp cannot be reused for
+  another request.
+- **Difficulty.** A base `D` that costs a browser about a second, raised by one bit for each further tenth
+  of the public cap in use, so a flood gets slower for the flooder as the pool drains. `GET /split/status`
+  reports the current `D`, and a stale stamp gets 428 with the current `D` so the front can retry.
+- **Numbers.** The base difficulty and the step are set in the proof-of-work change, measured in a
+  browser, not guessed here.
+
+## Not in this note
+
+- The front's own allowlist and its connection cap to the daemon (the daemon already caps connections).
+- The front's identity and session design for public swaps.
+- Submit's adversarial test suite and review. Submit is unchanged here, but the scoped token is what that
+  suite tests against: a changed output, an extra input, a swapped or duplicated marker, a changed
+  sequence or locktime, a non-ALL sighash on any input, a PSBT for another job or another scope, and a
+  resubmit after cancel or after expiry.
+
+## Tests
+
+- The split token gets 403 on every route outside the surface, including `/events`, the page and its
+  assets, `/status` and `/split/markers`; the operator token keeps every route.
+- With `SWAP_SPLIT_TOKEN_FILE` unset, the split-scope behaviour is absent and the existing suite passes
+  unchanged; with the two tokens equal, the daemon does not start.
+- Cross-scope access to jobs and scans is refused.
+- A public reservation expires after its window, a failed Submit keeps it, and the cap holds under a
+  flood of Builds while an operator Build still succeeds.
+- A pool persisted before the change loads.
+- Under the split token with no Electrum server, the lookup refuses and the node sees no `scantxoutset`.
+- Stamps: a missing, short, stale, replayed or other-body stamp is refused; a valid one passes.
+
+## Order of work
+
+Four changes, each with its tests: (1) the scoped token, `/split/status` and scope isolation; (2) the
+public reservation window and cap; (3) Electrum-only lookup under the split token; (4) proof of work,
+together with the front that computes it.

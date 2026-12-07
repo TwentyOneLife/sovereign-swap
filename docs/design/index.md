@@ -23,6 +23,9 @@ The notes below are listed in order. Each links to the full text.
   signing round for many coins, with the source and destination pairing rule.
 - [0035 - Split: a consumed marker, and speeding up a stuck split](/design/0035-split-consumed-marker-or-cpfp) -
   no marker change and no taint list, a user-signed replacement instead of CPFP.
+- [0037 - Split: a scoped token and public limits for a hosted front](/design/0037-split-token-for-a-hosted-front) -
+  proposed: a second token the daemon accepts only on the split surface, short public reservations with
+  a pool cap, Electrum-only lookup and proof of work. Off by default.
 - [0026 - Offer lifecycle and maker reliability](/design/0026-offer-lifecycle-and-maker-reliability) - withdraw, maker-set expiry, and why penalizing a maker does not fit a non-custodial, no-identity system.
 
 ## Transport, client, and cryptography
