@@ -300,6 +300,7 @@ pub(crate) fn handle_engine_cmd(
             let voluntary_fee_sat = engine.voluntary_fee_sat(id);
             // Design 0036: our lock's rate and fee, beside the chain's current estimate.
             let lock_fee = engine.lock_fee(id);
+            let lock_slow = engine.lock_slow(id);
             // #291: whether this parked funding is output-only (inputless PSBT the user funds from their
             // own wallet), and, if so, the exact outputs to pay, so the GUI can show a "pay exactly
             // this" instruction instead of the impossible "open this PSBT in Sparrow/Shrike".
@@ -317,6 +318,7 @@ pub(crate) fn handle_engine_cmd(
                     j["lock_fee_sat"] = json!(fee);
                 }
                 j["lock_fee_estimate_sat_vb"] = json!(lock_estimate);
+                j["lock_slow"] = json!(lock_slow);
                 if let Some(psbt) = &pending {
                     j["pending_lock_psbt"] = json!(psbt);
                     j["awaiting_external_funding"] = json!(awaiting_external_funding);

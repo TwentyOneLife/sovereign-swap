@@ -864,3 +864,102 @@ fn abort_refuses_a_swap_whose_lock_is_funded() {
         "a funded swap must not be force-abandoned by abort"
     );
 }
+
+/// Design 0036, step 2: a hot lock that waits is raised. The maker's lock waits through three empty
+/// blocks on its chain; the next tick replaces it with a higher fee (the same inputs, the same HTLC
+/// output), stores and broadcasts the replacement, and the swap then completes on it.
+#[test]
+fn a_waiting_hot_lock_is_raised_and_the_swap_completes() {
+    let Some(w) = World::start() else { return };
+    let (maker, taker) = w.parties(Chain::Xbtc);
+    raise_the_makers_waiting_lock(&w, maker, taker);
+}
+
+/// Design 0036 with a silent-payment fee on both legs: the raised lock keeps the fee output (same
+/// inputs, so the same silent-payment output) and the proof sent for the first version, which binds the
+/// inputs, still verifies on the replacement: the swap completes.
+#[test]
+fn a_raised_fee_bearing_lock_still_verifies() {
+    let Some(w) = World::start() else { return };
+    let secp = Secp256k1::new();
+    let recipient = SilentPaymentAddress {
+        scan: PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[0x33; 32]).unwrap()),
+        spend: PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[0x44; 32]).unwrap()),
+        network: Network::Regtest,
+    };
+    let fee_offer = Offer {
+        fee: Some(FeeTerms {
+            maker_bps: 20,
+            taker_bps: 30,
+            btc_address: Some(recipient.encode()),
+            xbtc_address: Some(recipient.encode()),
+        }),
+        ..offer(Chain::Xbtc)
+    };
+    let (maker, taker) = w.parties_offer(fee_offer.clone(), Chain::Xbtc, fee_offer.maker_amount);
+    raise_the_makers_waiting_lock(&w, maker, taker);
+}
+
+fn raise_the_makers_waiting_lock(w: &World, mut maker: Party, mut taker: Party) {
+    let lock_txid = |p: &mut Party| -> Option<String> {
+        p.engine().history()["swaps"][0]["our_lock_txid"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    // Tick until the maker has funded and broadcast its lock, mining nothing.
+    for _ in 0..5 {
+        maker.tick();
+        taker.tick();
+        if lock_txid(&mut maker).is_some() {
+            break;
+        }
+    }
+    let first = lock_txid(&mut maker).expect("the maker funded its lock");
+    let in_mempool = |txid: &str| {
+        w.xbtc
+            .call("getrawmempool", json!([]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t.as_str() == Some(txid))
+    };
+    assert!(in_mempool(&first), "the lock waits in the mempool");
+    let a = w.xbtc.call("getrawtransaction", json!([first, true]));
+    let empty = w.xbtc.new_address();
+    let mut raised = None;
+    for _ in 0..6 {
+        w.xbtc.call("generateblock", json!([empty, []]));
+        maker.tick();
+        let now = lock_txid(&mut maker).unwrap();
+        if now != first {
+            raised = Some(now);
+            break;
+        }
+    }
+    let raised = raised.expect("the waiting lock was raised");
+    assert!(in_mempool(&raised), "the replacement is in the mempool");
+    assert!(!in_mempool(&first), "the original was replaced");
+    let b = w.xbtc.call("getrawtransaction", json!([raised, true]));
+    let ins = |t: &serde_json::Value| -> Vec<(String, u64)> {
+        let mut v: Vec<_> = t["vin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["txid"].as_str().unwrap().to_owned(),
+                    i["vout"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(ins(&a), ins(&b), "the same inputs");
+    let id = maker.engine().swaps().next().unwrap().id;
+    let (rate, _) = maker.engine().lock_fee(id).unwrap();
+    assert!(rate > 2, "the recorded rate went up: {rate}");
+    // Mine normally: the swap completes on the replacement.
+    w.run(&mut maker, &mut taker, 40, always, false, both(Phase::Done));
+    assert_eq!(lock_txid(&mut maker).unwrap(), raised);
+}
