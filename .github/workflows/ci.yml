@@ -23,6 +23,18 @@ jobs:
       - name: Format, clippy, unit and regtest tests
         run: scripts/test-in-container.sh
 
+  # Known-vulnerability check of the locked dependencies (RustSec). Fails on a vulnerability;
+  # unmaintained and yanked notices are reported but allowed. Found serde_json RUSTSEC-2026-0650 on
+  # 2026-12-07, which no other job would have noticed.
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: cargo audit
+        run: |
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo audit
+
   no-internal-refs:
     runs-on: ubuntu-24.04
     steps:
