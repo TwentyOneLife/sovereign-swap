@@ -1106,13 +1106,14 @@ fn an_address_is_looked_up_through_electrum() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // The engine reads chain data through the same endpoint when one is set; it is not used here.
+    // The split-only setting: the lookup uses the canned server while the swap engine keeps reading
+    // from the node (xbtc_electrum stays empty).
     let settings = format!(
         r#"{{"btc_node":"http://127.0.0.1:{bp}","xbtc_node":"http://127.0.0.1:{xp}","relays":["{relay}"],
             "signer":"hot","btc_conf":1,"xbtc_conf":1,"margin_blocks":2,
             "btc_rpc_user":"u","btc_rpc_pass":"p","xbtc_rpc_user":"u","xbtc_rpc_pass":"p",
             "fee_enabled":true,"fee_xbtc_address":"{fee_addr}","split_fork_height":{FORK},
-            "xbtc_electrum":"127.0.0.1:{port}"}}"#,
+            "split_electrum":"127.0.0.1:{port}"}}"#,
         bp = btc.rpc_port,
         xp = xbtc.rpc_port,
     );

@@ -71,7 +71,7 @@ main path.
 
 ## Implementation notes
 
-- **The lookup** (`scan_address_electrum` in the daemon). With `xbtc_electrum` set, `POST /split/scan`
+- **The lookup** (`scan_address_electrum` in the daemon). With an Electrum endpoint set (see the last note), `POST /split/scan`
   answers `200 {status:"done", coins, via:"electrum"}` at once; without it, `202` and a scan job as
   before, so a caller that polls keeps working. One address per request; the web app sends them one
   after the other and refuses more than 20 per Find. If the Electrum server cannot be reached the
@@ -98,7 +98,8 @@ main path.
   headless browser run against a mock checked the instant answer, the 20-address cap, and the
   fallback's progress and Cancel.
 - **Not done here:** the live timing against the operator's Shulcrum. It needs a package release.
-- **Turning it on is a setting, and the setting does two things.** The lookup uses `xbtc_electrum`, the
-  same setting that moves the swap engine's BTC (Blake2b) chain reads and broadcasts to that server
-  (design 0016). So an operator who sets it for the split lookup also changes the swap path. If the
-  two should be separate, a split-only endpoint setting is a small follow-up; owner's call.
+- **Turning it on: a split-only setting.** The lookup uses `split_electrum`, a BTC (Blake2b) Electrum
+  endpoint read only by the split service, so an operator can make Find fast and keep the swap engine
+  reading from the node. Empty falls back to `xbtc_electrum`, which also moves the swap engine's BTC
+  (Blake2b) reads and broadcasts to that server (design 0016), then to the node scan. Owner decision,
+  2026-12-07. The daemon regtest sets only `split_electrum`.

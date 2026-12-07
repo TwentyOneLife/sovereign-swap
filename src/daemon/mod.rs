@@ -1583,15 +1583,12 @@ impl Daemon {
         }
         // Design 0033: with a BTC (Blake2b) Electrum server set, its scripthash index answers in well
         // under a second, so the lookup is a normal request: no job, no polling. Every coin it returns
-        // is checked again on the node. The address is not logged or kept.
-        let electrum = self
-            .state
-            .lock()
-            .unwrap()
-            .settings
-            .xbtc_electrum
-            .trim()
-            .to_owned();
+        // is checked again on the node. The address is not logged or kept. The split-only setting wins,
+        // so the lookup can be fast while swaps keep reading from the node.
+        let electrum = {
+            let st = self.state.lock().unwrap();
+            split_lookup_electrum(&st.settings).to_owned()
+        };
         if !electrum.is_empty() {
             return match scan_address_electrum(&electrum, &tor, &xbtc, fork_height, address) {
                 Ok(coins) => (
@@ -3254,6 +3251,15 @@ fn too_many_coins(n: usize) -> Option<String> {
     })
 }
 
+/// The Electrum endpoint the split address lookup uses (design 0033): the split-only setting, else the
+/// swap engine's BTC (Blake2b) one, else none (the slow node scan).
+fn split_lookup_electrum(settings: &Settings) -> &str {
+    match settings.split_electrum.trim() {
+        "" => settings.xbtc_electrum.trim(),
+        own => own,
+    }
+}
+
 /// The `(txid, vout)` of each coin in an Electrum `blockchain.scripthash.listunspent` reply (design
 /// 0033); malformed entries are skipped.
 fn parse_listunspent(reply: &Value) -> Vec<(String, u32)> {
@@ -3571,12 +3577,25 @@ fn serve_guard(bind: &str, has_basic_auth: bool) -> std::io::Result<()> {
 mod tests {
     use super::{
         bind_is_loopback, dest_shape_error, engine_call_on, parse_listunspent, resolve_tor_socks,
-        serve_guard, too_many_coins, Dispatch, EngineCmd, ENGINE_CALL_TIMEOUT, MAX_LOOKUP_COINS,
+        serve_guard, split_lookup_electrum, too_many_coins, Dispatch, EngineCmd, Settings,
+        ENGINE_CALL_TIMEOUT, MAX_LOOKUP_COINS,
     };
     use serde_json::json;
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    #[test]
+    fn the_split_only_electrum_setting_wins_and_falls_back() {
+        let mut s = Settings::default();
+        assert_eq!(split_lookup_electrum(&s), "");
+        s.xbtc_electrum = " swap.example:50001 ".into();
+        assert_eq!(split_lookup_electrum(&s), "swap.example:50001");
+        s.split_electrum = "split.example:50001".into();
+        assert_eq!(split_lookup_electrum(&s), "split.example:50001");
+        s.xbtc_electrum.clear();
+        assert_eq!(split_lookup_electrum(&s), "split.example:50001");
+    }
 
     #[test]
     fn an_electrum_listunspent_reply_gives_its_coins() {
