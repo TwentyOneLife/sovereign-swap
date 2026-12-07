@@ -32,6 +32,75 @@ const SPEND_CONF_TARGET: u16 = 3;
 /// = 14.1 sat/vB), rounded up, so a chain with no estimator keeps a safe, near-unchanged fee.
 const FALLBACK_SPEND_RATE_SAT_VB: u64 = 15;
 
+/// Blocks to target when estimating a lock's fee rate (design 0036): the same conservative 3-block
+/// estimate as a claim or refund, because a late lock eats into the counterparty's timelock window.
+pub const LOCK_CONF_TARGET: u16 = 3;
+
+/// The highest rate (sat/vB) the node's estimate may set for a lock on `chain` (design 0036, owner
+/// 2026-12-05): 100 on BTC (SHA256), 50 on BTC (Blake2b). In a true fee spike the lock waits rather
+/// than paying without limit on the user's behalf. The configured floor and the node's minimum relay
+/// rate are not capped: the first is the operator's own choice, the second the least a node accepts.
+pub fn lock_fee_cap_sat_vb(chain: Chain) -> u64 {
+    match chain {
+        Chain::Btc => 100,
+        Chain::Xbtc => 50,
+    }
+}
+
+/// Own-chain blocks a lock may wait unconfirmed before its fee is raised (design 0036, owner
+/// 2026-12-05), counted from when it was first seen or last raised.
+pub const LOCK_BUMP_AFTER_BLOCKS: u32 = 3;
+
+/// The rate to raise our unconfirmed lock to, or `None` to leave it (design 0036, step 2). A lock is
+/// raised when it has waited [`LOCK_BUMP_AFTER_BLOCKS`] since it was seen (or last raised), or when the
+/// chain's 2-block estimate `estimate_2` has risen above its `rate`. At most once per block, only ever
+/// up, never past `cap`; the new rate is at least a quarter more (and 1 sat/vB more) than the old, so
+/// the replacement clears BIP125's increment, and at least the estimate.
+pub fn lock_bump_rate(
+    rate: u64,
+    estimate_2: Option<u64>,
+    seen_height: u32,
+    now: u32,
+    last_bump: Option<u32>,
+    cap: u64,
+) -> Option<u64> {
+    if last_bump == Some(now) || rate >= cap {
+        return None;
+    }
+    let since = last_bump.map_or(seen_height, |b| b.max(seen_height));
+    let stuck = now >= since + LOCK_BUMP_AFTER_BLOCKS;
+    let behind = estimate_2.is_some_and(|e| e.min(cap) > rate);
+    if !(stuck || behind) {
+        return None;
+    }
+    Some(cap.min((rate + 1).max(rate * 5 / 4).max(estimate_2.unwrap_or(0))))
+}
+
+/// Whether our lock, unconfirmed since `seen_height`, has waited a quarter of the `lock_blocks` our side
+/// of the swap has before its timelock (design 0036, step 3): the point to warn, while there is still
+/// time for the counterparty to act.
+pub fn lock_is_slow(seen_height: u32, now: u32, lock_blocks: u32) -> bool {
+    now.saturating_sub(seen_height) >= (lock_blocks / 4).max(1)
+}
+
+/// The rate (sat/vB) a lock pays (design 0036): the node's estimate (capped at `cap`), never below the
+/// configured `floor` nor the node's minimum relay rate `mempool_min`. On a chain that cannot estimate
+/// this is the floor, which was the fixed rate before. A floor of 0 keeps its old meaning: no rate is
+/// given and the funding wallet estimates by itself.
+pub fn lock_fee_rate_sat_vb(
+    floor: u64,
+    estimate: Option<u64>,
+    mempool_min: Option<u64>,
+    cap: u64,
+) -> u64 {
+    if floor == 0 {
+        return 0;
+    }
+    floor
+        .max(estimate.map_or(0, |e| e.min(cap)))
+        .max(mempool_min.unwrap_or(0))
+}
+
 /// Default period between re-announcements of our own live offers (design 0020 decision 2). A relay's
 /// bounded store (design 0020 phase 1) can evict an offer under a flood; nothing re-publishes it today
 /// (not even a reconnect, which only re-subscribes), so a peer that subscribes after the eviction never
@@ -297,6 +366,23 @@ pub struct Record {
     /// rules. Absent in older records, hence `serde(default)`.
     #[serde(default)]
     pub spend_fee_sat: Option<u64>,
+    /// The rate (sat/vB) our lock was funded at (design 0036), for the swap detail. `None` when the
+    /// funding wallet chose it (a configured rate of 0) or the user's own wallet funds the lock
+    /// (output-only). Absent in older records, hence `serde(default)`.
+    #[serde(default)]
+    pub lock_fee_rate_sat_vb: Option<u64>,
+    /// The own-chain height our lock was first seen waiting for a block (design 0036), for the bump
+    /// trigger and the slow-lock warning; cleared once it confirms. Absent in older records.
+    #[serde(default)]
+    pub lock_seen_height: Option<u32>,
+    /// The own-chain height our lock's fee was last raised or a raise last tried, so at most once per
+    /// block (design 0036). Absent in older records.
+    #[serde(default)]
+    pub lock_bumped_height: Option<u32>,
+    /// Our lock has waited unconfirmed for a quarter of our side's lock window (design 0036, step 3).
+    /// Shown as a warning in the swap detail. Absent in older records.
+    #[serde(default)]
+    pub lock_slow: bool,
     /// Whether this swap is user-held (0027): its claim/refund keys and the maker's secret belong to
     /// the user, not the engine, so the engine parks the claim/refund for the user to sign instead of
     /// signing locally. FIXED when the swap is created (from `Config::user_held_spends` then), NOT
@@ -1329,6 +1415,30 @@ impl<T: Transport> Engine<T> {
         Ok(())
     }
 
+    /// Our lock's fee (design 0036): the rate it was funded at and its fee in sats (the rate times the
+    /// signed lock's vsize, as the funding wallet computes it). `None` before the lock is signed, or
+    /// when the rate was not ours to choose.
+    pub fn lock_fee(&self, id: [u8; 16]) -> Option<(u64, u64)> {
+        let r = self.records.iter().find(|r| r.swap.id == id)?;
+        let rate = r.lock_fee_rate_sat_vb?;
+        let vsize = r.funding.as_ref()?.vsize() as u64;
+        Some((rate, rate * vsize))
+    }
+
+    /// Whether our lock has waited unconfirmed for a quarter of our side's lock window (design 0036).
+    pub fn lock_slow(&self, id: [u8; 16]) -> bool {
+        self.records
+            .iter()
+            .find(|r| r.swap.id == id)
+            .is_some_and(|r| r.lock_slow)
+    }
+
+    /// The node's current 2-block fee estimate (sat/vB) for `chain`, shown beside a lock's own rate so
+    /// a user can see whether it is falling behind (design 0036).
+    pub fn fee_estimate_sat_vb(&self, chain: Chain) -> Option<u64> {
+        self.backend(chain).estimate_fee_sat_vb(2)
+    }
+
     /// The unsigned funding PSBT a swap is parked on, for the user to sign (E2, design 0017); `None`
     /// when the swap is not awaiting a funding signature.
     pub fn pending_lock_psbt(&self, id: [u8; 16]) -> Option<String> {
@@ -2009,6 +2119,10 @@ impl<T: Transport> Engine<T> {
             fee: None,
             received_fee: None,
             spend_fee_sat: None,
+            lock_fee_rate_sat_vb: None,
+            lock_seen_height: None,
+            lock_bumped_height: None,
+            lock_slow: false,
             // 0027: fixed at creation from the config, never read live, so a later gate flip does not
             // change how this swap settles. The commitments were already sourced from the user's
             // bundle (or the engine's keys) above, consistently with this flag.
@@ -2297,8 +2411,97 @@ impl<T: Transport> Engine<T> {
         Ok(true)
     }
 
+    /// Design 0036: our lock while it waits for a block. Records when it was first seen, marks it slow
+    /// after a quarter of our side's lock window, and raises its fee (`lock_bump_rate`) when this
+    /// chain's signer can sign a fee-only replacement (the hot wallet signer, tested; a remote signer
+    /// takes the same `sign` call, untested; never output-only or interactive, which get the warning). The replacement is stored before it is broadcast, so a
+    /// restart resends it. Once a version confirms, the record follows it. Never fails the tick: a
+    /// failed raise is logged and the swap goes on exactly as before.
+    fn tend_own_lock(&mut self, i: usize, view: &ChainView) {
+        let swap = &self.records[i].swap;
+        let (lock, now, own_chain, lock_blocks) = match swap.role {
+            Role::Maker => (
+                view.maker_lock.clone(),
+                view.maker_chain_height,
+                swap.offer.maker_chain,
+                u32::from(swap.offer.maker_lock_blocks),
+            ),
+            Role::Taker => (
+                view.taker_lock.clone(),
+                view.taker_chain_height,
+                swap.offer.maker_chain.other(),
+                u32::from(swap.offer.taker_lock_blocks),
+            ),
+        };
+        let (Some(lock), Some(funding)) = (lock, self.records[i].funding.clone()) else {
+            return;
+        };
+        let stored = funding.compute_txid();
+        let before = (
+            self.records[i].lock_seen_height,
+            self.records[i].lock_bumped_height,
+            self.records[i].lock_slow,
+        );
+        if lock.confirmed_height.is_some() {
+            // Whichever version confirmed is our lock now.
+            if lock.outpoint.txid != stored {
+                if let Ok(tx) = self.backend(own_chain).get_tx(lock.outpoint.txid) {
+                    self.records[i].funding = Some(tx);
+                }
+            }
+            self.records[i].lock_seen_height = None;
+            self.records[i].lock_slow = false;
+        } else {
+            let seen = *self.records[i].lock_seen_height.get_or_insert(now);
+            self.records[i].lock_slow = lock_is_slow(seen, now, lock_blocks);
+            let rate = self.records[i].lock_fee_rate_sat_vb;
+            let last = self.records[i].lock_bumped_height;
+            // Only the lock we stored is ours to replace; one we do not know (raised elsewhere) is left.
+            let raise = rate.filter(|_| lock.outpoint.txid == stored).and_then(|r| {
+                lock_bump_rate(
+                    r,
+                    self.backend(own_chain).estimate_fee_sat_vb(2),
+                    seen,
+                    now,
+                    last,
+                    lock_fee_cap_sat_vb(own_chain),
+                )
+            });
+            if let Some(new_rate) = raise {
+                self.records[i].lock_bumped_height = Some(now);
+                match self.nodes[&own_chain].bump_lock(&funding, new_rate) {
+                    Ok(Some(tx)) => {
+                        self.records[i].funding = Some(tx.clone());
+                        self.records[i].lock_fee_rate_sat_vb = Some(new_rate);
+                        if let Err(e) = self.save(&self.records[i]) {
+                            eprintln!("lock fee raise: could not save the replacement: {e:?}");
+                            return;
+                        }
+                        if let Err(e) = self.backend(own_chain).broadcast(&tx) {
+                            eprintln!("lock fee raise: broadcast failed: {e:?}");
+                        }
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("lock fee raise to {new_rate} sat/vB failed: {e:?}"),
+                }
+            }
+        }
+        let after = (
+            self.records[i].lock_seen_height,
+            self.records[i].lock_bumped_height,
+            self.records[i].lock_slow,
+        );
+        if after != before || self.records[i].funding.as_ref() != Some(&funding) {
+            if let Err(e) = self.save(&self.records[i]) {
+                eprintln!("lock watch: could not save: {e:?}");
+            }
+        }
+    }
+
     fn advance(&mut self, i: usize) -> Result<(), EngineError> {
         let view = self.view(&self.records[i])?;
+        self.tend_own_lock(i, &view);
 
         // E2 terminal watch (design 0019): a swap that abandoned while a handed-out PSBT could still
         // land is not skipped by tick() while its marker is set. If the user's lock has now appeared,
@@ -2516,10 +2719,22 @@ impl<T: Transport> Engine<T> {
                         Some(FeeTamper::Underpay(sat)) => (Amount::from_sat(*sat), dest),
                         None => (amount, dest),
                     });
+                    // Design 0036: the node's 3-block estimate, between the configured floor (and
+                    // the node's minimum relay rate) and the chain's cap.
+                    let lock_rate = lock_fee_rate_sat_vb(
+                        self.config.funding_fee_rate(own_chain),
+                        self.backend(own_chain)
+                            .estimate_fee_sat_vb(LOCK_CONF_TARGET),
+                        self.nodes[&own_chain].mempool_min_fee_sat_vb(),
+                        lock_fee_cap_sat_vb(own_chain),
+                    );
+                    let output_only = self.nodes[&own_chain].is_output_only();
+                    self.records[i].lock_fee_rate_sat_vb =
+                        (lock_rate > 0 && !output_only).then_some(lock_rate);
                     match self.nodes[&own_chain].fund(
                         own_contract,
                         lock_amount,
-                        self.config.funding_fee_rate(own_chain),
+                        lock_rate,
                         self.config.policy.funding_minconf(own_chain),
                         other,
                         fee.as_ref().map(|(a, dest)| (*a, dest)),
@@ -2713,6 +2928,60 @@ mod tests {
     use crate::fee::FeeRates;
     use crate::swap::Role;
     use bitcoin::Amount;
+
+    #[test]
+    fn a_lock_is_raised_after_three_blocks_or_when_the_estimate_passes_it() {
+        use super::lock_bump_rate;
+        // Seen at 100: nothing until 103, then at least a quarter more.
+        assert_eq!(lock_bump_rate(4, None, 100, 102, None, 50), None);
+        assert_eq!(lock_bump_rate(4, None, 100, 103, None, 50), Some(5));
+        assert_eq!(lock_bump_rate(20, None, 100, 103, None, 50), Some(25));
+        // The next raise waits three blocks from the last one, and never twice in a block.
+        assert_eq!(lock_bump_rate(5, None, 100, 105, Some(103), 50), None);
+        assert_eq!(lock_bump_rate(5, None, 100, 106, Some(103), 50), Some(6));
+        assert_eq!(lock_bump_rate(5, Some(30), 100, 103, Some(103), 50), None);
+        // An estimate above the rate raises at once, to the estimate.
+        assert_eq!(lock_bump_rate(2, Some(9), 100, 100, None, 50), Some(9));
+        assert_eq!(lock_bump_rate(9, Some(9), 100, 101, None, 50), None);
+        // Never past the cap, and nothing once at it.
+        assert_eq!(lock_bump_rate(45, Some(300), 100, 100, None, 50), Some(50));
+        assert_eq!(lock_bump_rate(50, Some(300), 100, 110, None, 50), None);
+    }
+
+    #[test]
+    fn a_lock_is_slow_after_a_quarter_of_its_window() {
+        use super::lock_is_slow;
+        assert!(!lock_is_slow(100, 109, 40));
+        assert!(lock_is_slow(100, 110, 40));
+        assert!(
+            lock_is_slow(100, 101, 2),
+            "a tiny window warns after one block"
+        );
+        assert!(!lock_is_slow(100, 100, 2));
+    }
+
+    #[test]
+    fn the_lock_rate_follows_the_estimate_between_floor_and_cap() {
+        use super::{lock_fee_cap_sat_vb, lock_fee_rate_sat_vb};
+        use crate::swap::Chain;
+        assert_eq!(lock_fee_cap_sat_vb(Chain::Btc), 100);
+        assert_eq!(lock_fee_cap_sat_vb(Chain::Xbtc), 50);
+        // No estimate (a quiet chain): the floor, which was the fixed rate before.
+        assert_eq!(lock_fee_rate_sat_vb(2, None, None, 50), 2);
+        assert_eq!(lock_fee_rate_sat_vb(2, None, Some(1), 50), 2);
+        // An estimate above the floor wins; one below it does not.
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(5), Some(1), 50), 5);
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(1), Some(1), 50), 2);
+        // The cap bounds the estimate only.
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(300), Some(1), 50), 50);
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(300), Some(1), 100), 100);
+        assert_eq!(lock_fee_rate_sat_vb(80, Some(300), None, 50), 80);
+        // The node's minimum relay rate is never undercut, even above the cap.
+        assert_eq!(lock_fee_rate_sat_vb(2, None, Some(4), 50), 4);
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(300), Some(70), 50), 70);
+        // A configured 0 still leaves the rate to the funding wallet.
+        assert_eq!(lock_fee_rate_sat_vb(0, Some(30), Some(4), 50), 0);
+    }
 
     #[test]
     fn a_leg_below_the_minimum_trade_owes_no_fee_output_107() {

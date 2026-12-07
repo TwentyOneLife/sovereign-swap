@@ -298,13 +298,27 @@ pub(crate) fn handle_engine_cmd(
             let spend_template = engine.pending_spend_template(id);
             // #270: the voluntary fee this swap owes on our lock, for the swap-detail fee breakdown.
             let voluntary_fee_sat = engine.voluntary_fee_sat(id);
+            // Design 0036: our lock's rate and fee, beside the chain's current estimate.
+            let lock_fee = engine.lock_fee(id);
+            let lock_slow = engine.lock_slow(id);
             // #291: whether this parked funding is output-only (inputless PSBT the user funds from their
             // own wallet), and, if so, the exact outputs to pay, so the GUI can show a "pay exactly
             // this" instruction instead of the impossible "open this PSBT in Sparrow/Shrike".
             let awaiting_external_funding = engine.awaiting_external_funding(id);
             let funding_outputs = engine.external_funding_outputs(id);
+            let own_chain = engine.swaps().find(|s| s.id == id).map(|s| match s.role {
+                crate::swap::Role::Maker => s.offer.maker_chain,
+                crate::swap::Role::Taker => s.offer.maker_chain.other(),
+            });
+            let lock_estimate = own_chain.and_then(|c| engine.fee_estimate_sat_vb(c));
             let detail = base.map(|(mut j, side, mlb, tlb, key_index, contracts, mld, tld)| {
                 j["voluntary_fee_sat"] = json!(voluntary_fee_sat);
+                if let Some((rate, fee)) = lock_fee {
+                    j["lock_fee_rate_sat_vb"] = json!(rate);
+                    j["lock_fee_sat"] = json!(fee);
+                }
+                j["lock_fee_estimate_sat_vb"] = json!(lock_estimate);
+                j["lock_slow"] = json!(lock_slow);
                 if let Some(psbt) = &pending {
                     j["pending_lock_psbt"] = json!(psbt);
                     j["awaiting_external_funding"] = json!(awaiting_external_funding);
