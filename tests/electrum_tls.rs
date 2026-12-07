@@ -97,8 +97,8 @@ fn endpoints_parse_by_scheme() {
         (e.host.as_str(), e.port, e.tls, e.is_onion()),
         ("shulcrum.onion", 50002, true, true)
     );
-    let e = parse_endpoint("tcp://10.0.0.5:50001").unwrap();
-    assert_eq!((e.host.as_str(), e.port, e.tls), ("10.0.0.5", 50001, false));
+    let e = parse_endpoint("tcp://electrum.example:50001").unwrap();
+    assert_eq!((e.host.as_str(), e.port, e.tls), ("electrum.example", 50001, false));
     for bad in [
         "",
         "host",
