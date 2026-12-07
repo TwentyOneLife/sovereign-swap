@@ -1178,3 +1178,147 @@ fn an_address_is_looked_up_through_electrum() {
     );
     assert_eq!(of(&post)["kind"], json!("blake2b_coin"), "{v}");
 }
+
+/// Design 0037 Decision 4, through the daemon against a forked pair: with four markers, Builds under
+/// the split token stop at two (half the pool) with a "busy" answer, the operator still builds, a
+/// public cancel frees a public slot, and a failed public Submit keeps its reservation.
+#[test]
+fn public_builds_are_capped_and_the_operator_still_builds() {
+    const FORK: u32 = 110;
+    let Some(pair) = ForkedPair::start(FORK) else {
+        return;
+    };
+    let btc = &pair.btc;
+    let xbtc = &pair.xbtc;
+    let relay = RelayServer::new(RelayConfig::default())
+        .spawn("127.0.0.1:0")
+        .unwrap();
+    let fee_addr = xbtc.new_bech32_address();
+    let dir = std::env::temp_dir().join(format!(
+        "sovswap-split-cap-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = format!(
+        r#"{{"btc_node":"http://127.0.0.1:{bp}","xbtc_node":"http://127.0.0.1:{xp}","relays":["{relay}"],
+            "signer":"hot","btc_conf":1,"xbtc_conf":1,"margin_blocks":2,
+            "btc_rpc_user":"u","btc_rpc_pass":"p","xbtc_rpc_user":"u","xbtc_rpc_pass":"p",
+            "fee_enabled":true,"fee_xbtc_address":"{fee_addr}","split_fork_height":{FORK}}}"#,
+        bp = btc.rpc_port,
+        xp = xbtc.rpc_port,
+    );
+    std::fs::write(dir.join("settings.json"), settings).unwrap();
+    let token_file = dir.join("split_token");
+    let (addr, operator) = Daemon::open_with(&dir, Some(&token_file))
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let public = std::fs::read_to_string(&token_file).unwrap();
+
+    // Four 300-sat markers in the daemon's funding wallet: the public cap is two.
+    let swap_wallet_name = xbtc
+        .call("listwallets", json!([]))
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .find(|w| w.starts_with("swap-") && !w.ends_with("-watch"))
+        .expect("daemon created a swap wallet")
+        .to_owned();
+    let swap = xbtc.rpc.wallet(&swap_wallet_name);
+    let swap_addr = || {
+        swap.call("getnewaddress", json!(["", "bech32"]))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut coinbases = Vec::new();
+    for _ in 0..4 {
+        xbtc.call("generatetoaddress", json!([1, swap_addr()]));
+        coinbases.push(xbtc.coinbase_txid(xbtc.height()));
+    }
+    xbtc.mine(101);
+    for cb in &coinbases {
+        xbtc.split_off_marker(&swap, cb, &swap_addr(), 300);
+    }
+
+    // A Build of one pre-fork Knots coinbase (each height its own coin) under `token`.
+    let build = |token: &str, h: u64| {
+        let dest = xbtc.new_bech32_address();
+        request(
+            &addr,
+            "POST",
+            "/split/build",
+            token,
+            &format!(
+                r#"{{"sha_coins":[{{"txid":"{}","vout":0}}],"dest":"{dest}"}}"#,
+                xbtc.coinbase_txid(h)
+            ),
+        )
+    };
+    let job_of = |body: &str| {
+        serde_json::from_str::<Value>(body).unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let reserved = || {
+        let (_, s) = request(&addr, "GET", "/status", &operator, "");
+        serde_json::from_str::<Value>(&s).unwrap()["markers"]["reserved"]
+            .as_u64()
+            .unwrap()
+    };
+    let public_room = || {
+        let (code, s) = request(&addr, "GET", "/split/status", &public, "");
+        assert_eq!(code, 200, "{s}");
+        serde_json::from_str::<Value>(&s).unwrap()["markers_available"]
+            .as_u64()
+            .unwrap()
+    };
+
+    let (code, body) = build(&public, 75);
+    assert_eq!(code, 200, "first public build: {body}");
+    let first = job_of(&body);
+    assert_eq!(public_room(), 1);
+    let (code, body) = build(&public, 76);
+    assert_eq!(code, 200, "second public build: {body}");
+    assert_eq!(public_room(), 0, "half the pool is the public cap");
+    let (code, body) = build(&public, 77);
+    assert_eq!(code, 503, "{body}");
+    assert!(body.contains("busy, try again"), "{body}");
+    assert!(
+        !body.contains("fund the swap wallet"),
+        "no operator detail: {body}"
+    );
+    let (code, body) = build(&operator, 77);
+    assert_eq!(code, 200, "the operator still builds: {body}");
+    assert_eq!(reserved(), 3);
+
+    // A failed public Submit keeps the reservation, so the user can paste the right PSBT.
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/submit",
+        &public,
+        &format!(r#"{{"job_id":"{first}","psbt":"cHNidP8="}}"#),
+    );
+    assert!(code != 200 && code != 410, "{code} {body}");
+    assert_eq!(reserved(), 3, "kept after a failed submit");
+
+    // Cancelling its own job frees a public slot.
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/cancel",
+        &public,
+        &format!(r#"{{"job_id":"{first}"}}"#),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(reserved(), 2);
+    assert_eq!(public_room(), 1);
+    let (code, body) = build(&public, 78);
+    assert_eq!(code, 200, "a freed slot is usable: {body}");
+}
