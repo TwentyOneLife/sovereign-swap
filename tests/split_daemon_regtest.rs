@@ -108,12 +108,17 @@ fn split_build_sign_submit_through_the_daemon() {
         .as_str()
         .unwrap()
         .to_owned();
-    xbtc.call("generatetoaddress", json!([1, marker_addr]));
-    xbtc.mine(101); // mature the marker coinbase
+    xbtc.call("generatetoaddress", json!([1, marker_addr.clone()]));
+    let coinbase = xbtc.coinbase_txid(xbtc.height());
+    // Mature the coinbase. Design 0035: the pool takes only marker-sized coins, so split a 300-sat
+    // marker off it (the rest returns to the swap wallet as change, too big to be a marker).
+    xbtc.mine(101);
+    let swap = xbtc.rpc.wallet(&swap_wallet_name);
+    xbtc.split_off_marker(&swap, &coinbase, &marker_addr, 300);
 
     // #312: the funding-view replay pre-check over the daemon's own (hot) Blake2b funding wallet. Its
-    // only UTXO is the post-fork Blake2b coinbase above, which does NOT exist on the BTC node, so it
-    // is safe and nothing is flagged. This also proves the handler checks the xbtc wallet against the
+    // UTXOs (the marker and the change) descend only from the post-fork Blake2b coinbase above, which
+    // does NOT exist on the BTC node, so they are safe and nothing is flagged. This also proves the handler checks the xbtc wallet against the
     // OTHER chain (btc): were it checked against xbtc itself, that coin would read as unspent/replayable.
     let (code, body) = request(
         &addr,
@@ -322,10 +327,35 @@ fn split_build_sign_submit_through_the_daemon() {
     assert_eq!(code, 200, "submit failed: {body}");
     let out: Value = serde_json::from_str(&body).unwrap();
     let txid = out["txid"].as_str().unwrap();
-    // The split's change is tainted, never lent again.
+    // Design 0035: the marker is consumed, nothing is tainted (there is no marker change).
     let m = markers(&addr, &token);
-    assert_eq!(m["tainted"], json!(1), "{m}");
+    assert_eq!(m["tainted"], json!(0), "{m}");
     assert_eq!(m["reserved"], json!(0), "{m}");
+    assert_eq!(m["available"].as_u64().unwrap() + 1, lendable, "{m}");
+    // Two outputs: the separated value and the service fee. The marker pays the network fee first;
+    // the user pays only the rest, as Build reported.
+    let split = xbtc.call("getrawtransaction", json!([txid, true]));
+    assert_eq!(split["vout"].as_array().unwrap().len(), 2, "{split}");
+    let built_marker_fee = built["marker_fee_sat"].as_u64().unwrap();
+    assert_eq!(built_marker_fee, 300, "{built}");
+    let user_fee = built["network_fee_sat"].as_u64().unwrap();
+    let sha_value = (xbtc.call("getrawtransaction", json!([sha, true]))["vout"][0]["value"]
+        .as_f64()
+        .unwrap()
+        * 1e8)
+        .round() as u64;
+    let out_sum: u64 = split["vout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["value"].as_f64().unwrap() * 1e8).round() as u64)
+        .sum();
+    // The transaction's fee is the whole marker plus the user's share; nothing else leaves the outputs.
+    assert_eq!(
+        sha_value + built_marker_fee - out_sum,
+        built_marker_fee + user_fee,
+        "the network fee is the marker plus the user's share: {built}"
+    );
 
     // The move is live on Blake2b; on SHA256 it is rejected for missing inputs (the marker is absent).
     let hex = xbtc.call("getrawtransaction", json!([txid]));
@@ -372,15 +402,16 @@ fn split_build_sign_submit_through_the_daemon() {
     // Regression (2026-12-06, release test on the live node): a marker spent outside a split (the
     // operator swept the funding wallet) stayed in the saved pool, so /split/markers and /status kept
     // counting it. A marker scan now drops every pool marker the wallet no longer lists.
-    let swap = xbtc.rpc.wallet(&swap_wallet_name);
     let fresh = swap
         .call("getnewaddress", json!(["", "bech32"]))
         .unwrap()
         .as_str()
         .unwrap()
         .to_owned();
-    xbtc.call("generatetoaddress", json!([1, fresh]));
+    xbtc.call("generatetoaddress", json!([1, fresh.clone()]));
+    let fresh_coinbase = xbtc.coinbase_txid(xbtc.height());
     xbtc.mine(101);
+    xbtc.split_off_marker(&swap, &fresh_coinbase, &fresh, 300);
     let (code, body) = request(&addr, "POST", "/split/markers", &token, "");
     assert_eq!(code, 200, "markers failed: {body}");
     let before: Value = serde_json::from_str(&body).unwrap();
@@ -463,15 +494,18 @@ fn split_signs_a_coin_held_in_the_daemon_hot_funding_wallet() {
         .to_owned();
     let swap = xbtc.rpc.wallet(&swap_wallet_name);
 
-    // A matured post-fork Blake2b-Coin in the swap wallet, to lend as the marker.
+    // A matured post-fork Blake2b-Coin in the swap wallet, and a 300-sat marker split off it (design
+    // 0035: the pool takes only marker-sized coins).
     let marker_addr = swap
         .call("getnewaddress", json!(["", "bech32"]))
         .unwrap()
         .as_str()
         .unwrap()
         .to_owned();
-    xbtc.call("generatetoaddress", json!([1, marker_addr]));
+    xbtc.call("generatetoaddress", json!([1, marker_addr.clone()]));
+    let coinbase = xbtc.coinbase_txid(xbtc.height());
     xbtc.mine(101);
+    xbtc.split_off_marker(&swap, &coinbase, &marker_addr, 300);
 
     // Make the DAEMON's hot funding wallet own the pre-fork SHA-Coin: import the mining wallet's PRIVATE
     // descriptors into it at timestamp 0 so it rescans and can sign the existing block-60 coinbase, without
@@ -560,12 +594,14 @@ fn split_signs_a_coin_held_in_the_daemon_hot_funding_wallet() {
     );
 
     // Build with NO dest: for a daemon-owned coin the daemon must pick a funding-wallet address itself.
+    // It replaces the job above, as the web app does, so the single marker is free again.
+    let first = built_ext["job_id"].as_str().unwrap();
     let (code, body) = request(
         &addr,
         "POST",
         "/split/build",
         &token,
-        &format!(r#"{{"sha_coins":[{{"txid":"{sha}","vout":0}}]}}"#),
+        &format!(r#"{{"sha_coins":[{{"txid":"{sha}","vout":0}}],"replaces":"{first}"}}"#),
     );
     assert_eq!(code, 200, "build failed: {body}");
     let built: Value = serde_json::from_str(&body).unwrap();
@@ -677,6 +713,22 @@ fn split_in_descriptor_backed_cold_funding_is_user_signed() {
         "engine with cold (descriptor-backed) Blake2b funding did not start: {status}"
     );
 
+    // Design 0035: a 300-sat marker split off a post-fork coinbase of 'w' (the watched wallet). And a
+    // smaller marker-sized coin paid to the FEE address, which 'w' also owns: the pool uses the
+    // smallest marker, so only the scan's fee-address skip keeps a service fee output out of the pool.
+    let (marker_txid, _) = xbtc.split_off_marker(
+        &xbtc.wallet(),
+        &pair.blake2b_coin_txid(),
+        &xbtc.new_bech32_address(),
+        300,
+    );
+    let (fee_coin_txid, _) = xbtc.split_off_marker(
+        &xbtc.wallet(),
+        &xbtc.coinbase_txid(FORK as u64 + 1),
+        &fee_addr,
+        294,
+    );
+
     let sha = pair.knots_sha_coin_txid();
     // Cold funding needs a user-chosen destination (the daemon signs nothing and picks nothing).
     let dest = xbtc.new_bech32_address();
@@ -701,6 +753,11 @@ fn split_in_descriptor_backed_cold_funding_is_user_signed() {
     // can find its keys; the direct PSBT build carries none. Core's walletprocesspsbt signs by script and
     // would pass without them, so assert them here. Both the marker and the coin input must carry one.
     let decoded = xbtc.call("decodepsbt", json!([psbt]));
+    assert_eq!(
+        built["marker"]["txid"].as_str(),
+        Some(marker_txid.as_str()),
+        "the coin paid to the fee address ({fee_coin_txid}) must never be a marker: {body}"
+    );
     let marker_txid = built["marker"]["txid"].as_str().unwrap();
     let marker_vout = built["marker"]["vout"].as_u64().unwrap();
     let inputs = decoded["tx"]["vin"].as_array().unwrap();
@@ -759,4 +816,343 @@ fn split_in_descriptor_backed_cold_funding_is_user_signed() {
         json!(false),
         "SHA256 must reject the cold split (missing marker input)"
     );
+}
+
+/// Design 0034: several coins in one job, through the daemon. A three-coin job to one destination
+/// (N:1) and a two-coin job to two destinations (N:N, paired in order) are built, signed by the user's
+/// wallet, co-signed and broadcast; each is rejected on SHA256 for the missing marker. Also the refusals
+/// that need no node work: more than 20 coins, a coin listed twice, a destination with no coins.
+#[test]
+fn split_several_coins_per_job_through_the_daemon() {
+    const FORK: u32 = 110;
+    let Some(pair) = ForkedPair::start(FORK) else {
+        return;
+    };
+    let btc = &pair.btc;
+    let xbtc = &pair.xbtc;
+    let relay = RelayServer::new(RelayConfig::default())
+        .spawn("127.0.0.1:0")
+        .unwrap();
+    let fee_addr = xbtc.new_bech32_address();
+    let dir = std::env::temp_dir().join(format!(
+        "sovswap-split-multi-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = format!(
+        r#"{{"btc_node":"http://127.0.0.1:{bp}","xbtc_node":"http://127.0.0.1:{xp}","relays":["{relay}"],
+            "signer":"hot","btc_conf":1,"xbtc_conf":1,"margin_blocks":2,
+            "btc_rpc_user":"u","btc_rpc_pass":"p","xbtc_rpc_user":"u","xbtc_rpc_pass":"p",
+            "fee_enabled":true,"fee_xbtc_address":"{fee_addr}","split_fork_height":{FORK}}}"#,
+        bp = btc.rpc_port,
+        xp = xbtc.rpc_port,
+    );
+    std::fs::write(dir.join("settings.json"), settings).unwrap();
+    let (addr, token) = Daemon::open(&dir).unwrap().spawn().unwrap();
+
+    // Two 300-sat markers in the daemon's funding wallet, one per job.
+    let swap_wallet_name = xbtc
+        .call("listwallets", json!([]))
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .find(|w| w.starts_with("swap-") && !w.ends_with("-watch"))
+        .expect("daemon created a swap wallet")
+        .to_owned();
+    let swap = xbtc.rpc.wallet(&swap_wallet_name);
+    let swap_addr = || {
+        swap.call("getnewaddress", json!(["", "bech32"]))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut coinbases = Vec::new();
+    for _ in 0..2 {
+        xbtc.call("generatetoaddress", json!([1, swap_addr()]));
+        coinbases.push(xbtc.coinbase_txid(xbtc.height()));
+    }
+    xbtc.mine(101);
+    for cb in &coinbases {
+        xbtc.split_off_marker(&swap, cb, &swap_addr(), 300);
+    }
+
+    // Refusals before any node work.
+    let many: Vec<String> = (0..21)
+        .map(|i| format!(r#"{{"txid":"{i:064x}","vout":0}}"#))
+        .collect();
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/build",
+        &token,
+        &format!(
+            r#"{{"sha_coins":[{}],"dest":"{fee_addr}"}}"#,
+            many.join(",")
+        ),
+    );
+    assert_eq!(code, 422, "{body}");
+    assert!(body.contains("at most 20 coins"), "{body}");
+    let one = pair.xbtc.coinbase_txid(70);
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/build",
+        &token,
+        &format!(
+            r#"{{"groups":[{{"coins":[{{"txid":"{one}","vout":0}}],"dest":"{fee_addr}"}},{{"coins":[{{"txid":"{one}","vout":0}}],"dest":"{fee_addr}"}}]}}"#
+        ),
+    );
+    assert_eq!(code, 422, "{body}");
+    assert!(body.contains("listed twice"), "{body}");
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/build",
+        &token,
+        &format!(
+            r#"{{"groups":[{{"coins":[{{"txid":"{one}","vout":0}}],"dest":"{fee_addr}"}},{{"coins":[],"dest":"{fee_addr}"}}]}}"#
+        ),
+    );
+    assert_eq!(code, 422, "{body}");
+    assert!(body.contains("at least one coin"), "{body}");
+
+    // Build, user-sign, submit; return the broadcast transaction.
+    let run = |build_body: String| -> (Value, Value) {
+        let (code, body) = request(&addr, "POST", "/split/build", &token, &build_body);
+        assert_eq!(code, 200, "build failed: {body}");
+        let built: Value = serde_json::from_str(&body).unwrap();
+        let signed = xbtc
+            .wallet()
+            .call("walletprocesspsbt", json!([built["psbt"]]))
+            .unwrap();
+        let (code, body) = request(
+            &addr,
+            "POST",
+            "/split/submit",
+            &token,
+            &format!(
+                r#"{{"job_id":"{}","psbt":"{}"}}"#,
+                built["job_id"].as_str().unwrap(),
+                signed["psbt"].as_str().unwrap()
+            ),
+        );
+        assert_eq!(code, 200, "submit failed: {body}");
+        let txid = serde_json::from_str::<Value>(&body).unwrap()["txid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tx = xbtc.call("getrawtransaction", json!([txid, true]));
+        let hex = tx["hex"].as_str().unwrap();
+        let reject = btc.call("testmempoolaccept", json!([[hex]]));
+        assert_eq!(reject[0]["allowed"], json!(false), "SHA256 must reject it");
+        let reason = reject[0]["reject-reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("missing") || reason.contains("inputs-missingorspent"),
+            "SHA256 reject reason should be missing inputs, got: {reason}"
+        );
+        (built, tx)
+    };
+    let sats = |v: &Value| (v.as_f64().unwrap() * 1e8).round() as u64;
+    let coin = |h: u64| format!(r#"{{"txid":"{}","vout":0}}"#, xbtc.coinbase_txid(h));
+    let value = |h: u64| {
+        sats(
+            &xbtc.call("getrawtransaction", json!([xbtc.coinbase_txid(h), true]))["vout"][0]
+                ["value"],
+        )
+    };
+
+    // N:1: three coins, one destination. Two outputs.
+    let (v70, v71, v72) = (value(70), value(71), value(72));
+    let dest = xbtc.new_bech32_address();
+    let (built, tx) = run(format!(
+        r#"{{"sha_coins":[{},{},{}],"dest":"{dest}"}}"#,
+        coin(70),
+        coin(71),
+        coin(72)
+    ));
+    let vout = tx["vout"].as_array().unwrap();
+    assert_eq!(tx["vin"].as_array().unwrap().len(), 4, "{tx}");
+    assert_eq!(vout.len(), 2, "{tx}");
+    assert_eq!(vout[0]["scriptPubKey"]["address"], json!(dest));
+    assert_eq!(
+        sats(&vout[0]["value"]),
+        built["outputs"][0]["value_sat"].as_u64().unwrap()
+    );
+    let total = v70 + v71 + v72;
+    assert_eq!(
+        sats(&vout[0]["value"])
+            + built["fee_sat"].as_u64().unwrap()
+            + built["network_fee_sat"].as_u64().unwrap(),
+        total,
+        "{built}"
+    );
+
+    // N:N: coin 73 to the first destination, coin 74 to the second, in order. Three outputs.
+    let (d1, d2) = (xbtc.new_bech32_address(), xbtc.new_bech32_address());
+    let (built, tx) = run(format!(
+        r#"{{"groups":[{{"coins":[{}],"dest":"{d1}"}},{{"coins":[{}],"dest":"{d2}"}}]}}"#,
+        coin(73),
+        coin(74)
+    ));
+    let vout = tx["vout"].as_array().unwrap();
+    assert_eq!(vout.len(), 3, "{tx}");
+    assert_eq!(vout[0]["scriptPubKey"]["address"], json!(d1));
+    assert_eq!(vout[1]["scriptPubKey"]["address"], json!(d2));
+    assert_eq!(vout[2]["scriptPubKey"]["address"], json!(fee_addr));
+    for (i, h) in [(0usize, 73u64), (1, 74)] {
+        let o = &built["outputs"][i];
+        assert_eq!(sats(&vout[i]["value"]), o["value_sat"].as_u64().unwrap());
+        assert_eq!(
+            o["value_sat"].as_u64().unwrap()
+                + o["fee_share_sat"].as_u64().unwrap()
+                + o["network_fee_share_sat"].as_u64().unwrap(),
+            value(h),
+            "each destination pays only its own share: {built}"
+        );
+    }
+    // The job's history entry lists both destinations.
+    let (code, body) = request(&addr, "GET", "/history", &token, "");
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(&format!("{d1}, {d2}")), "{body}");
+}
+
+/// A canned Electrum server: every connection gets `listunspent` as the answer to each request line.
+/// Stands in for Shulcrum, which the forked regtest pair needs (stock Fulcrum refuses the Blake2b
+/// headers) and CI does not have (design 0033, test plan). Returns the port.
+fn canned_electrum(listunspent: Value) -> u16 {
+    use std::io::BufRead;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let reply = listunspent.clone();
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                for line in std::io::BufReader::new(stream)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        break;
+                    };
+                    let result = match req["method"].as_str() {
+                        Some("blockchain.scripthash.listunspent") => reply.clone(),
+                        _ => Value::Null,
+                    };
+                    let out = json!({"id": req["id"], "result": result}).to_string() + "\n";
+                    if writer.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Design 0033: with a BTC (Blake2b) Electrum server set, `/split/scan` answers at once (no job). Every
+/// coin the server names is checked again on the node: the pre-fork coin needs protecting, a post-fork
+/// coin at the same address does not, and an invented coin or one paying another address is dropped,
+/// so a lying server can hide a coin but never add one.
+#[test]
+fn an_address_is_looked_up_through_electrum() {
+    const FORK: u32 = 110;
+    let Some(pair) = ForkedPair::start(FORK) else {
+        return;
+    };
+    let (btc, xbtc) = (&pair.btc, &pair.xbtc);
+    let sha = pair.knots_sha_coin_txid();
+    let coin_addr = xbtc.call("getrawtransaction", json!([sha, true]))["vout"][0]["scriptPubKey"]
+        ["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A post-fork coin at the same address: a coinbase mined to it after the fork, so Blake2b-only
+    // (a coin sent there from the wallet would descend from pre-fork coins and be a SHA-Coin itself).
+    xbtc.call("generatetoaddress", json!([1, coin_addr]));
+    let post = xbtc.coinbase_txid(xbtc.height());
+    let elsewhere = xbtc
+        .call("sendtoaddress", json!([xbtc.new_bech32_address(), 0.001]))
+        .as_str()
+        .unwrap()
+        .to_owned();
+    xbtc.mine(1);
+    let elsewhere_vout = xbtc.call("getrawtransaction", json!([elsewhere, true]))["vout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["value"].as_f64() == Some(0.001))
+        .map(|o| o["n"].as_u64().unwrap())
+        .unwrap();
+    let port = canned_electrum(json!([
+        {"tx_hash": sha, "tx_pos": 0, "value": 1, "height": 1},
+        {"tx_hash": post, "tx_pos": 0, "value": 1, "height": 200},
+        {"tx_hash": "ab".repeat(32), "tx_pos": 0, "value": 50_000, "height": 150},
+        {"tx_hash": elsewhere, "tx_pos": elsewhere_vout, "value": 100_000, "height": 200}
+    ]));
+
+    let relay = RelayServer::new(RelayConfig::default())
+        .spawn("127.0.0.1:0")
+        .unwrap();
+    let fee_addr = xbtc.new_bech32_address();
+    let dir = std::env::temp_dir().join(format!(
+        "sovswap-split-electrum-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The split-only setting: the lookup uses the canned server while the swap engine keeps reading
+    // from the node (xbtc_electrum stays empty).
+    let settings = format!(
+        r#"{{"btc_node":"http://127.0.0.1:{bp}","xbtc_node":"http://127.0.0.1:{xp}","relays":["{relay}"],
+            "signer":"hot","btc_conf":1,"xbtc_conf":1,"margin_blocks":2,
+            "btc_rpc_user":"u","btc_rpc_pass":"p","xbtc_rpc_user":"u","xbtc_rpc_pass":"p",
+            "fee_enabled":true,"fee_xbtc_address":"{fee_addr}","split_fork_height":{FORK},
+            "split_electrum":"127.0.0.1:{port}"}}"#,
+        bp = btc.rpc_port,
+        xp = xbtc.rpc_port,
+    );
+    std::fs::write(dir.join("settings.json"), settings).unwrap();
+    let (addr, token) = Daemon::open(&dir).unwrap().spawn().unwrap();
+
+    let started = Instant::now();
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/scan",
+        &token,
+        &format!(r#"{{"address":"{coin_addr}"}}"#),
+    );
+    assert_eq!(code, 200, "an Electrum lookup answers at once: {body}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], json!("done"));
+    assert_eq!(v["via"], json!("electrum"));
+    let coins = v["coins"].as_array().unwrap();
+    assert_eq!(
+        coins.len(),
+        2,
+        "the invented coin and the other address's coin are dropped: {v}"
+    );
+    let of = |txid: &str| coins.iter().find(|c| c["txid"] == json!(txid)).unwrap();
+    assert_eq!(
+        of(&sha)["needs_split"],
+        json!(true),
+        "the pre-fork coin: {v}"
+    );
+    assert!(
+        of(&sha)["value_sat"].as_u64().unwrap() > 1,
+        "the value comes from the node, not the server: {v}"
+    );
+    assert_eq!(
+        of(&post)["needs_split"],
+        json!(false),
+        "the post-fork coin: {v}"
+    );
+    assert_eq!(of(&post)["kind"], json!("blake2b_coin"), "{v}");
 }

@@ -829,6 +829,9 @@ impl Daemon {
             ("GET", p) if p.starts_with("/split/scan/") => {
                 self.get_scan(&p["/split/scan/".len()..])
             }
+            ("DELETE", p) if p.starts_with("/split/scan/") => {
+                self.cancel_scan(&p["/split/scan/".len()..])
+            }
             ("POST", "/split/verify") => self.split_verify(&req.body),
             ("POST", "/split/build") => self.split_build(&req.body),
             ("POST", "/split/submit") => self.split_submit(&req.body),
@@ -1197,7 +1200,7 @@ impl Daemon {
                         &client,
                         std::slice::from_ref(&p.script_pubkey),
                         &f,
-                        &p.script_pubkey,
+                        std::slice::from_ref(&p.script_pubkey),
                     )
                 });
                 (
@@ -1578,6 +1581,23 @@ impl Daemon {
                 json!({"error": "the Blake2b node needs a synced txindex to classify coins"}),
             );
         }
+        // Design 0033: with a BTC (Blake2b) Electrum server set, its scripthash index answers in well
+        // under a second, so the lookup is a normal request: no job, no polling. Every coin it returns
+        // is checked again on the node. The address is not logged or kept. The split-only setting wins,
+        // so the lookup can be fast while swaps keep reading from the node.
+        let electrum = {
+            let st = self.state.lock().unwrap();
+            split_lookup_electrum(&st.settings).to_owned()
+        };
+        if !electrum.is_empty() {
+            return match scan_address_electrum(&electrum, &tor, &xbtc, fork_height, address) {
+                Ok(coins) => (
+                    200,
+                    json!({"status": "done", "address": address, "coins": coins, "via": "electrum"}),
+                ),
+                Err((code, e)) => (code, json!({ "error": e })),
+            };
+        }
         // scantxoutset walks the whole (mainnet-sized) UTXO set and classify reads a tx per coin, which
         // takes minutes (#199). Run it on a background thread (#206) so the request returns at once with
         // a scan id; the GUI polls GET /split/scan/{id}. The fast checks above (address, txindex) have
@@ -1601,20 +1621,50 @@ impl Daemon {
         std::thread::spawn(move || {
             let result = scan_address(&xn, &xu, &xp, &xca, &tor, fork_height, &address);
             if let Some(job) = scans.lock().unwrap().get_mut(&id) {
-                job.done = Some(result);
+                // A cancelled job keeps its "cancelled".
+                if job.done.is_none() {
+                    job.done = Some(result);
+                }
             }
         });
         (202, json!({ "scan_id": scan_id, "status": "scanning" }))
     }
 
-    /// Poll an async coin-scan job (#206): `{status:"scanning"}` while it runs, `{status:"done", coins}`
-    /// when finished, `{status:"error", error}` on failure, or 404 for an unknown or expired id.
+    /// A connection to the BTC (Blake2b) node from the current settings, for the scan's progress and
+    /// cancel (design 0033).
+    fn xbtc_client(&self) -> Option<crate::rpc::Client> {
+        let s = &self.state.lock().unwrap().settings;
+        let tor = resolve_tor_socks(std::env::var("SWAP_TOR_SOCKS").ok(), &s.tor_socks);
+        connect_client(
+            &s.xbtc_node,
+            &s.xbtc_rpc_user,
+            &s.xbtc_rpc_pass,
+            &s.xbtc_rpc_ca,
+            &tor,
+        )
+        .ok()
+    }
+
+    /// Poll an async coin-scan job (#206): `{status:"scanning", progress}` while it runs (progress is
+    /// the percent the node reports, design 0033), `{status:"done", coins}` when finished,
+    /// `{status:"error", error}` on failure, or 404 for an unknown or expired id.
     fn get_scan(&self, scan_id: &str) -> (u16, Value) {
+        let running =
+            matches!(self.scans.lock().unwrap().get(scan_id), Some(j) if j.done.is_none());
+        // Asked outside the lock: the node may take a moment, and the scan thread writes the result.
+        let progress = running
+            .then(|| self.xbtc_client())
+            .flatten()
+            .and_then(|c| c.call("scantxoutset", json!(["status"])).ok())
+            .and_then(|v| v["progress"].as_f64());
         let jobs = self.scans.lock().unwrap();
         match jobs.get(scan_id) {
             None => (404, json!({"error": "unknown or expired scan"})),
             Some(j) => match &j.done {
-                None => (200, json!({"status": "scanning", "address": j.address})),
+                None => (
+                    200,
+                    json!({"status": "scanning", "address": j.address, "progress": progress}),
+                ),
                 Some(Ok(coins)) => (
                     200,
                     json!({"status": "done", "address": j.address, "coins": coins}),
@@ -1624,30 +1674,87 @@ impl Daemon {
         }
     }
 
+    /// Cancel a running coin-scan job (design 0033): `scantxoutset abort` on the node, and the job
+    /// ends as an error "cancelled". The node runs one scan at a time, so this is the one running.
+    fn cancel_scan(&self, scan_id: &str) -> (u16, Value) {
+        if !matches!(self.scans.lock().unwrap().get(scan_id), Some(j) if j.done.is_none()) {
+            return (404, json!({"error": "no running scan with that id"}));
+        }
+        let aborted = self
+            .xbtc_client()
+            .and_then(|c| c.call("scantxoutset", json!(["abort"])).ok())
+            .is_some_and(|v| v == json!(true));
+        if let Some(j) = self.scans.lock().unwrap().get_mut(scan_id) {
+            j.done = Some(Err("cancelled".to_owned()));
+        }
+        (200, json!({ "cancelled": true, "aborted": aborted }))
+    }
+
     /// Coin-split service (P5): build the UNSIGNED separating PSBT for the lent-marker move. Body
     /// `{"sha_coins":[{"txid","vout"}...],"dest":"<Blake2b address>"}`. Reserves a marker (auto-scanning
     /// the swap wallet's Blake2b-Coins when the pool is empty), builds the PSBT with the user's
-    /// SHA-Coin(s) + our lent marker, persists the exact transaction as a job, and returns it to sign.
+    /// SHA-Coin(s) + our marker (consumed into the fee, design 0035), persists the exact transaction as
+    /// a job, and returns it to sign.
     /// We co-sign the marker only at `/split/submit`, after checking the signed tx is the one we built.
     fn split_build(&self, body: &[u8]) -> (u16, Value) {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "body must be JSON"}));
         };
-        // Optional: required only for a user-held coin. For a hot funding-wallet coin the daemon picks
+        // Design 0034: `groups`, a list of {coins, dest}, sends each group's coins to its destination
+        // in one transaction. The single form, `sha_coins` + `dest`, is one group. A destination is
+        // optional: required only for user-held coins. For hot funding-wallet coins the daemon picks
         // the destination itself (below, #314), so the caller need not, and must not, name one.
-        let dest_req = req["dest"].as_str().map(str::to_owned);
-        let coins: Vec<(String, u32)> = req["sha_coins"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|c| {
-                        Some((c["txid"].as_str()?.to_owned(), c["vout"].as_u64()? as u32))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if coins.is_empty() {
+        let parse_coins = |v: &Value| -> Vec<(String, u32)> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| {
+                            Some((c["txid"].as_str()?.to_owned(), c["vout"].as_u64()? as u32))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // (coins, destination) per group.
+        type Group = (Vec<(String, u32)>, Option<String>);
+        let groups: Vec<Group> = match req["groups"].as_array() {
+            Some(gs) => gs
+                .iter()
+                .map(|g| {
+                    (
+                        parse_coins(&g["coins"]),
+                        g["dest"].as_str().map(str::to_owned),
+                    )
+                })
+                .collect(),
+            None => vec![(
+                parse_coins(&req["sha_coins"]),
+                req["dest"].as_str().map(str::to_owned),
+            )],
+        };
+        if groups.iter().all(|g| g.0.is_empty()) {
             return (422, json!({"error": "sha_coins required"}));
+        }
+        if groups.iter().any(|g| g.0.is_empty()) {
+            return (
+                422,
+                json!({"error": "every destination needs at least one coin"}),
+            );
+        }
+        let coins: Vec<(String, u32)> = groups.iter().flat_map(|g| g.0.clone()).collect();
+        if coins.len() > crate::split::MAX_SPLIT_COINS {
+            let e = crate::split::SplitError::TooManyCoins {
+                count: coins.len(),
+                max: crate::split::MAX_SPLIT_COINS,
+            };
+            return (422, json!({"error": e.to_string()}));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some((t, v)) = coins.iter().find(|c| !seen.insert((*c).clone())) {
+            return (
+                422,
+                json!({"error": format!("coin {t}:{v} is listed twice")}),
+            );
         }
         let (
             xn,
@@ -1779,59 +1886,98 @@ impl Daemon {
         // separated value must return to the funding wallet anyway (that is what lets the funding view's
         // safe balance cover the leg), so the daemon picks a fresh funding-wallet address and ignores any
         // caller-supplied `dest`. A user-held coin keeps naming its own destination.
-        let (dest, dest_str) = if !daemon_owned.is_empty() {
-            let picked = wallet
-                .call("getnewaddress", json!(["", "bech32"]))
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned));
-            match picked.as_deref().and_then(parse_addr) {
-                Some(d) => (d, picked.unwrap()),
-                None => {
-                    return (
-                        502,
-                        json!({"error": "could not get a funding-wallet destination for the split"}),
-                    )
+        // One destination per group (design 0034); a hot job gets a fresh funding-wallet address each.
+        let mut dests: Vec<(bitcoin::Address, String)> = Vec::new();
+        for (_, dest_req) in &groups {
+            let picked = if !daemon_owned.is_empty() {
+                let picked = wallet
+                    .call("getnewaddress", json!(["", "bech32"]))
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                match picked.as_deref().and_then(parse_addr) {
+                    Some(d) => (d, picked.unwrap()),
+                    None => {
+                        return (
+                            502,
+                            json!({"error": "could not get a funding-wallet destination for the split"}),
+                        )
+                    }
                 }
-            }
-        } else {
-            let Some(dest_str) = dest_req else {
-                return (422, json!({"error": "dest required"}));
+            } else {
+                let Some(dest_str) = dest_req.clone() else {
+                    return (422, json!({"error": "dest required"}));
+                };
+                let Some(dest) = parse_addr(&dest_str) else {
+                    return (
+                        422,
+                        json!({"error": format!("dest {dest_str} is not a valid address for this chain")}),
+                    );
+                };
+                (dest, dest_str)
             };
-            let Some(dest) = parse_addr(&dest_str) else {
-                return (
-                    422,
-                    json!({"error": "dest is not a valid address for this chain"}),
-                );
-            };
-            (dest, dest_str)
-        };
+            dests.push(picked);
+        }
 
         // Check the user's coins before a marker is reserved: a coin that is spent, or a vout that does
         // not exist, must not hold a marker for an hour, nor be hidden behind "no lendable marker".
         let mut user_inputs = Vec::new();
-        for (txid, vout) in &coins {
-            match crate::split::prepare_input(&xbtc, fork_height, txid, *vout) {
-                Ok(p) => user_inputs.push(p),
-                Err(e) => return (422, json!({"error": format!("input {txid}:{vout}: {e}")})),
+        let mut split_dests = Vec::new();
+        for ((group, _), (dest, _)) in groups.iter().zip(&dests) {
+            let mut sha_value_sat = 0;
+            for (txid, vout) in group {
+                match crate::split::prepare_input(&xbtc, fork_height, txid, *vout) {
+                    Ok(p) => {
+                        sha_value_sat += p.input.value_sat;
+                        user_inputs.push(p);
+                    }
+                    Err(e) => return (422, json!({"error": format!("input {txid}:{vout}: {e}")})),
+                }
             }
+            split_dests.push(crate::split::SplitDest {
+                address: dest.clone(),
+                sha_value_sat,
+            });
         }
+        let dest_spks: Vec<_> = dests.iter().map(|(d, _)| d.script_pubkey()).collect();
         // A coin too small to clear dust is refused here too, before a marker is held for it.
         let user_total: u64 = user_inputs.iter().map(|p| p.input.value_sat).sum();
         let user_spks: Vec<_> = user_inputs
             .iter()
             .map(|p| p.script_pubkey.clone())
             .collect();
-        let min_coin = split_min_coin_sat(
-            &wallet,
-            &user_spks,
-            &fee_addr.script_pubkey(),
-            &dest.script_pubkey(),
-        );
-        if user_total < min_coin {
+        let min_coin =
+            split_min_coin_sat(&wallet, &user_spks, &fee_addr.script_pubkey(), &dest_spks);
+        if dests.len() == 1 && user_total < min_coin {
             return (
                 422,
                 json!({"error": format!("this coin is too small for the service: the smallest coin it can separate is {min_coin} sats, this one is {user_total}"), "min_value_sat": min_coin}),
             );
+        }
+        if dests.len() > 1 {
+            // Several destinations: each separated output must clear dust after its share of the
+            // fees, counted as if the user paid the whole network fee (the marker usually does).
+            let (net_fee, _) = split_fee_with_a_segwit_marker(
+                &wallet,
+                &user_spks,
+                &fee_addr.script_pubkey(),
+                &dest_spks,
+            );
+            let fee_sat = crate::split::project_fee_sat(user_total, crate::split::FEE_BPS);
+            let fee_dust = crate::split::dust_limit_sat(&fee_addr.script_pubkey());
+            if fee_sat < fee_dust {
+                return (
+                    422,
+                    json!({"error": format!("these coins are too small for the service together: the service fee would be {fee_sat} sats, under the {fee_dust}-sat dust limit")}),
+                );
+            }
+            let named: Vec<_> = split_dests
+                .iter()
+                .zip(&dests)
+                .map(|(d, (a, s))| (s.clone(), a.script_pubkey(), d.sha_value_sat))
+                .collect();
+            if let Err(e) = crate::split::split_outputs(&named, fee_sat, net_fee) {
+                return (422, json!({"error": e.to_string()}));
+            }
         }
 
         // One open job per browser session: a new build first ends the session's previous job (sent as
@@ -1886,48 +2032,33 @@ impl Daemon {
             );
         };
         let marker_out = (marker_input.input.txid.clone(), marker_input.input.vout);
+        // The consumed marker's whole value goes to the network fee (design 0035).
+        let marker_fee_sat = marker_input.input.value_sat;
 
         // Build. On any failure, release the reservation.
-        // psbt, project fee, unsigned tx hex, protected value, network fee, network fee rate
-        type Built = (String, u64, String, u64, u64, f64);
+        // psbt, project fee, unsigned tx hex, protected value, network fee, network fee rate,
+        // per-destination outputs
+        type Built = (
+            String,
+            u64,
+            String,
+            u64,
+            u64,
+            f64,
+            Vec<crate::split::SplitOutput>,
+        );
         let build = (|| -> Result<Built, (u16, Value)> {
             let mut prepared = user_inputs;
             prepared.push(marker_input);
-            // The marker is recovered to a change address of the funding wallet. A keyed (hot) wallet
-            // holds all four descriptor types, so keep its historical bech32 change. A watch-only (cold)
-            // wallet may hold only one type, and the node default (legacy on Knots) would error "no legacy
-            // addresses available"; match the type to its own active change descriptor (wpkh/tr/pkh/sh, #310).
-            let change_type = if xbtc_keyed {
-                "bech32"
-            } else {
-                change_address_type(&wallet)
-            };
-            let change_str = match wallet.call("getrawchangeaddress", json!([change_type])) {
-                Ok(v) => v
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or((502, json!({"error": "change address was not a string"})))?,
-                Err(e) => {
-                    return Err((
-                        502,
-                        json!({"error": format!("could not get a change address: {e:?}")}),
-                    ))
-                }
-            };
-            let change =
-                parse_addr(&change_str).ok_or((502, json!({"error": "bad change address"})))?;
+            // Two outputs, no marker change (design 0035): the marker is consumed into the network
+            // fee, and the user pays only what it does not cover.
             let input_scripts: Vec<_> = prepared.iter().map(|p| p.script_pubkey.clone()).collect();
-            let (net_fee, rate) = estimate_network_fee(
-                &wallet,
-                &input_scripts,
-                &[
-                    dest.script_pubkey(),
-                    fee_addr.script_pubkey(),
-                    change.script_pubkey(),
-                ],
-            );
+            let mut output_spks = dest_spks.clone();
+            output_spks.push(fee_addr.script_pubkey());
+            let (needed_fee, rate) = estimate_network_fee(&wallet, &input_scripts, &output_spks);
+            let net_fee = crate::split::user_network_fee_sat(needed_fee, marker_fee_sat);
             let psbt =
-                crate::split::build_split_psbt(&prepared, &dest, &fee_addr, &change, net_fee)
+                crate::split::build_split_psbt_to(&prepared, &split_dests, &fee_addr, needed_fee)
                     .map_err(|e| (422, json!({"error": format!("{e}")})))?;
             // #310: the PSBT is built directly, so its inputs carry no BIP32 derivation. A watch-only
             // (cold) funding wallet is signed by the USER's own wallet or an air-gapped device (Sparrow,
@@ -1951,17 +2082,42 @@ impl Daemon {
                 .map(|p| p.input.value_sat)
                 .sum();
             let fee_sat = crate::split::project_fee_sat(protected_sat, crate::split::FEE_BPS);
-            Ok((psbt, fee_sat, unsigned_hex, protected_sat, net_fee, rate))
+            // The same shares the builder used, for the web app to show per destination.
+            let outputs = crate::split::split_outputs(
+                &split_dests
+                    .iter()
+                    .map(|d| {
+                        (
+                            d.address.to_string(),
+                            d.address.script_pubkey(),
+                            d.sha_value_sat,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                fee_sat,
+                net_fee,
+            )
+            .map_err(|e| (422, json!({"error": format!("{e}")})))?;
+            Ok((
+                psbt,
+                fee_sat,
+                unsigned_hex,
+                protected_sat,
+                net_fee,
+                rate,
+                outputs,
+            ))
         })();
-        let (psbt, fee_sat, unsigned_hex, protected_sat, network_fee_sat, fee_rate) = match build {
-            Ok(v) => v,
-            Err(err) => {
-                let mut st = self.split.lock().unwrap();
-                st.pool.release(&job_id);
-                let _ = st.save(&self.data_dir.join("split.json"));
-                return err;
-            }
-        };
+        let (psbt, fee_sat, unsigned_hex, protected_sat, network_fee_sat, fee_rate, outputs) =
+            match build {
+                Ok(v) => v,
+                Err(err) => {
+                    let mut st = self.split.lock().unwrap();
+                    st.pool.release(&job_id);
+                    let _ = st.save(&self.data_dir.join("split.json"));
+                    return err;
+                }
+            };
         {
             let mut st = self.split.lock().unwrap();
             st.set_job(&job_id, unsigned_hex);
@@ -1972,7 +2128,12 @@ impl Daemon {
                     protected_sat,
                     fee_sat,
                     inputs: coins.iter().map(|(t, v)| format!("{t}:{v}")).collect(),
-                    dest: dest_str.to_owned(),
+                    // Several destinations (design 0034) are listed in order, comma separated.
+                    dest: dests
+                        .iter()
+                        .map(|(_, s)| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
                 },
             );
             // #314: persist which inputs the daemon will sign, so submit treats exactly this set (plus the
@@ -1997,11 +2158,25 @@ impl Daemon {
                 "job_id": job_id,
                 "psbt": psbt,
                 "fee_sat": fee_sat,
-                // The network fee the user pays out of their own output, and its rate, so the web app
+                // The part of the network fee the user pays out of their own output (usually 0: the
+                // consumed marker pays it), the marker's own contribution, and the rate, so the web app
                 // can show the full cost before the user signs.
                 "network_fee_sat": network_fee_sat,
+                "marker_fee_sat": marker_fee_sat,
                 "fee_rate_sat_vb": fee_rate,
                 "marker": {"txid": marker_out.0, "vout": marker_out.1},
+                // Design 0034: what each destination receives and the fee shares taken from it, in the
+                // order of the request's groups.
+                "outputs": dests
+                    .iter()
+                    .zip(&outputs)
+                    .map(|((_, s), o)| json!({
+                        "dest": s,
+                        "value_sat": o.value_sat,
+                        "fee_share_sat": o.fee_share_sat,
+                        "network_fee_share_sat": o.network_fee_share_sat,
+                    }))
+                    .collect::<Vec<_>>(),
                 // #314: true when the daemon signs the coin inputs itself (a hot funding-wallet coin), so
                 // the GUI skips the "sign in your wallet" step and posts straight to /split/submit.
                 "daemon_signed": !daemon_owned.is_empty(),
@@ -2013,7 +2188,7 @@ impl Daemon {
     /// `{"job_id":"...","psbt":"<base64>"}`. Validates the signed transaction is byte-for-byte the one we
     /// built for this job and that the user's inputs use an ALL-family sighash (never ANYONECANPAY), then
     /// co-signs ONLY the marker on the ORIGINAL base64 (so a 0x21 sighash byte is not rewritten),
-    /// finalizes and broadcasts, and taints the recovered-marker change so it is never lent again.
+    /// finalizes and broadcasts. The marker is consumed into the network fee (design 0035).
     /// `POST /split/check-address {address, role}`: is this a usable address for the Split tab, so the
     /// field can turn green or red while the user types. `role` is `source` (the BTC (SHA256) address
     /// to look up) or `dest` (the BTC (Blake2b) destination, which must not be the service's own fee
@@ -2223,9 +2398,28 @@ impl Daemon {
     /// after `require_txindex` on `btc`.
     fn refresh_markers(&self, wallet: &Client, xbtc: &Client, btc: &Client, fork_height: u32) {
         // A failed `listunspent` must not empty the pool: skip the whole scan and try again next time.
-        let Some(unspent) = try_list_unspent(wallet) else {
+        let Some(listed) = try_list_unspent_addressed(wallet) else {
             return;
         };
+        // A coin paid to a fee address is never a marker: since design 0035 nothing is tainted, and a
+        // service fee output in the funding wallet has a user's coin in its history.
+        let fee_addresses: std::collections::HashSet<String> = {
+            let s = &self.state.lock().unwrap().settings;
+            std::iter::once(&s.fee_xbtc_address)
+                .chain(s.fee_xbtc_addresses.iter())
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect()
+        };
+        let unspent: Vec<(String, u32, u64)> = listed
+            .iter()
+            .map(|(t, v, sat, _)| (t.clone(), *v, *sat))
+            .collect();
+        let fee_paid: std::collections::HashSet<(String, u32)> = listed
+            .into_iter()
+            .filter(|(_, _, _, a)| fee_addresses.contains(a))
+            .map(|(t, v, _, _)| (t, v))
+            .collect();
         let mut candidates: Vec<(String, u32, u64)> = {
             let mut st = self.split.lock().unwrap();
             let held: std::collections::HashSet<(String, u32)> =
@@ -2233,7 +2427,9 @@ impl Daemon {
             st.pool.retain_unspent(&held);
             unspent
                 .into_iter()
-                .filter(|(t, v, sat)| st.marker_candidate(t, *v, *sat))
+                .filter(|(t, v, sat)| {
+                    !fee_paid.contains(&(t.clone(), *v)) && st.marker_candidate(t, *v, *sat)
+                })
                 .collect()
         };
         candidates.sort_by_key(|c| c.2);
@@ -2424,10 +2620,10 @@ impl Daemon {
             }
         };
         {
-            // Broadcast accepted: the marker is spent and its recovered change is output of THIS tx, so
-            // taint `txid` (finish_job) - the change can never be lent as a future marker.
+            // Broadcast accepted: the marker is consumed. No taint entry (design 0035): the split has
+            // no marker change, and the marker scan skips the fee address.
             let mut st = self.split.lock().unwrap();
-            st.finish_job(job_id, txid.clone());
+            st.finish_job(job_id);
             // Record the completed split in the History ledger (#218).
             st.record_submit(job_id, txid.clone(), unix_now());
             let _ = st.save(&self.data_dir.join("split.json"));
@@ -3040,6 +3236,112 @@ fn scan_address(
     Ok(coins)
 }
 
+/// The most coins one Electrum address lookup classifies (design 0033). Each coin costs a node lookup
+/// and a classification inline in the request, so an address with more would outlast a proxy's
+/// timeout; it is refused with a reason, and the coins can still be named one by one.
+const MAX_LOOKUP_COINS: usize = 100;
+
+/// The refusal for an address holding `n` coins, if over [`MAX_LOOKUP_COINS`].
+fn too_many_coins(n: usize) -> Option<String> {
+    (n > MAX_LOOKUP_COINS).then(|| {
+        format!(
+            "this address holds {n} coins, more than the {MAX_LOOKUP_COINS} one lookup checks; \
+             enter its coins as txid:vout instead"
+        )
+    })
+}
+
+/// The Electrum endpoint the split address lookup uses (design 0033): the split-only setting, else the
+/// swap engine's BTC (Blake2b) one, else none (the slow node scan).
+fn split_lookup_electrum(settings: &Settings) -> &str {
+    match settings.split_electrum.trim() {
+        "" => settings.xbtc_electrum.trim(),
+        own => own,
+    }
+}
+
+/// The `(txid, vout)` of each coin in an Electrum `blockchain.scripthash.listunspent` reply (design
+/// 0033); malformed entries are skipped.
+fn parse_listunspent(reply: &Value) -> Vec<(String, u32)> {
+    reply
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|u| {
+            let txid = u["tx_hash"].as_str()?;
+            let vout = u32::try_from(u["tx_pos"].as_u64()?).ok()?;
+            (txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| (txid.to_ascii_lowercase(), vout))
+        })
+        .collect()
+}
+
+/// Design 0033: an address's coins through the BTC (Blake2b) Electrum server at `endpoint`
+/// (`host:port`, through `tor` for an onion), each checked again on the node: it must be unspent there
+/// (`gettxout`, mempool included) and pay exactly this address's script, so a stale or lying server
+/// can hide a coin but never add one. Value from the node; classified as `scan_address` does.
+fn scan_address_electrum(
+    endpoint: &str,
+    tor: &str,
+    xbtc: &crate::rpc::Client,
+    fork_height: u32,
+    address: &str,
+) -> Result<Vec<Value>, (u16, String)> {
+    let gateway = |e: String| (502, e);
+    let script = address
+        .parse::<bitcoin::Address<_>>()
+        .map_err(|_| (422, "not a valid address".to_owned()))?
+        .assume_checked()
+        .script_pubkey();
+    let (host, port) = endpoint
+        .rsplit_once(':')
+        .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
+        .ok_or_else(|| {
+            gateway("the BTC (Blake2b) Electrum endpoint is not host:port".to_owned())
+        })?;
+    let socks = endpoint.contains(".onion").then_some(tor);
+    let client = crate::electrum::ElectrumClient::connect(host, port, socks)
+        .map_err(|e| gateway(format!("BTC (Blake2b) Electrum server: {e:?}")))?;
+    let reply = client
+        .call(
+            "blockchain.scripthash.listunspent",
+            json!([crate::electrum::scripthash(&script)]),
+        )
+        .map_err(|e| gateway(format!("BTC (Blake2b) Electrum server: {e:?}")))?;
+    let listed = parse_listunspent(&reply);
+    if let Some(e) = too_many_coins(listed.len()) {
+        return Err((422, e));
+    }
+    let src = crate::split::NodeTxSource::new(xbtc).map_err(|e| gateway(e.to_string()))?;
+    let want = script.to_hex_string();
+    let mut coins = Vec::new();
+    for (txid, vout) in listed {
+        let utxo = xbtc
+            .call("gettxout", json!([txid, vout, true]))
+            .map_err(|e| gateway(format!("Blake2b node: {e:?}")))?;
+        if utxo.is_null() || utxo["scriptPubKey"]["hex"].as_str() != Some(want.as_str()) {
+            continue;
+        }
+        let value_sat = utxo["value"]
+            .as_f64()
+            .map(|b| (b * 1e8).round() as u64)
+            .unwrap_or(0);
+        let Ok(kind) =
+            crate::split::classify(&src, fork_height, &txid, crate::split::DEFAULT_MAX_LOOKUPS)
+        else {
+            continue;
+        };
+        coins.push(json!({
+            "txid": txid,
+            "vout": vout,
+            "value_sat": value_sat,
+            "kind": match kind { crate::split::CoinKind::ShaCoin => "sha_coin", _ => "blake2b_coin" },
+            "needs_split": kind.needs_split(),
+        }));
+    }
+    Ok(coins)
+}
+
 /// Seconds since the Unix epoch (for marker-reservation timestamps).
 /// #257: a cheap up-front shape check for a per-trade claim/refund destination. The full network
 /// check happens at swap start (the node's `script_for`), but a silent-payment address can never be a
@@ -3102,6 +3404,16 @@ fn list_unspent(wallet: &Client) -> Vec<(String, u32, u64)> {
 /// The wallet's confirmed unspent coins, or `None` when the node could not be asked (so a caller can
 /// tell "no coins" from "no answer").
 fn try_list_unspent(wallet: &Client) -> Option<Vec<(String, u32, u64)>> {
+    Some(
+        try_list_unspent_addressed(wallet)?
+            .into_iter()
+            .map(|(t, v, sat, _)| (t, v, sat))
+            .collect(),
+    )
+}
+
+/// `try_list_unspent` with each coin's address (empty when the node gives none).
+fn try_list_unspent_addressed(wallet: &Client) -> Option<Vec<(String, u32, u64, String)>> {
     let listed = wallet.call("listunspent", json!([1])).ok()?;
     Some(
         listed
@@ -3112,38 +3424,11 @@ fn try_list_unspent(wallet: &Client) -> Option<Vec<(String, u32, u64)>> {
                     u["txid"].as_str()?.to_owned(),
                     u["vout"].as_u64()? as u32,
                     (u["amount"].as_f64()? * 1e8).round() as u64,
+                    u["address"].as_str().unwrap_or("").to_owned(),
                 ))
             })
             .collect(),
     )
-}
-
-/// The `getrawchangeaddress`/`getnewaddress` address-type matching the wallet's own active change
-/// descriptor, so a change address is derivable whatever the descriptor is. A watch-only (cold) funding
-/// wallet may hold only one type, and the node default (legacy on Knots) would error on a wpkh/tr wallet;
-/// a keyed (hot) wallet holds all four, so any type works. Falls back to `bech32` (the common wpkh case).
-fn change_address_type(wallet: &Client) -> &'static str {
-    let listed = wallet
-        .call("listdescriptors", json!([]))
-        .unwrap_or(Value::Null);
-    let desc = listed["descriptors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|d| {
-            d["internal"].as_bool().unwrap_or(false) && d["active"].as_bool().unwrap_or(false)
-        })
-        .and_then(|d| d["desc"].as_str())
-        .unwrap_or("");
-    if desc.starts_with("tr(") {
-        "bech32m"
-    } else if desc.starts_with("sh(") {
-        "p2sh-segwit"
-    } else if desc.starts_with("pkh(") {
-        "legacy"
-    } else {
-        "bech32" // wpkh/wsh and the default
-    }
 }
 
 /// Classify a coin by its funding txid on the Blake2b node (for the marker auto-scan).
@@ -3181,21 +3466,35 @@ fn estimate_network_fee(
 }
 
 /// The smallest coin the split service can separate, before a marker is chosen: the network fee is
-/// estimated with a native segwit marker and change (what a hot funding wallet lends and recovers to),
-/// so it can differ from the exact build by a few sats; `build_split_psbt` makes the final check.
+/// estimated with a native segwit marker and the two outputs, and counted as if the user paid all of it
+/// (the marker usually pays it), so this never admits a coin the build would refuse; `build_split_psbt`
+/// makes the final check.
 fn split_min_coin_sat(
     node: &Client,
     user_inputs: &[bitcoin::ScriptBuf],
     fee_spk: &bitcoin::ScriptBuf,
-    dest_spk: &bitcoin::ScriptBuf,
+    dest_spks: &[bitcoin::ScriptBuf],
 ) -> u64 {
+    let (net_fee, _) = split_fee_with_a_segwit_marker(node, user_inputs, fee_spk, dest_spks);
+    crate::split::min_split_value_sat(fee_spk, &dest_spks[0], net_fee)
+}
+
+/// The network fee of a split with these user inputs, a native segwit marker, these destinations and
+/// the fee output: the estimate before a marker is chosen. Returns (fee sats, rate sat/vB).
+fn split_fee_with_a_segwit_marker(
+    node: &Client,
+    user_inputs: &[bitcoin::ScriptBuf],
+    fee_spk: &bitcoin::ScriptBuf,
+    dest_spks: &[bitcoin::ScriptBuf],
+) -> (u64, f64) {
     use bitcoin::hashes::Hash as _;
-    let segwit = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
     let mut inputs = user_inputs.to_vec();
-    inputs.push(segwit.clone());
-    let (net_fee, _) =
-        estimate_network_fee(node, &inputs, &[dest_spk.clone(), fee_spk.clone(), segwit]);
-    crate::split::min_split_value_sat(fee_spk, dest_spk, net_fee)
+    inputs.push(bitcoin::ScriptBuf::new_p2wpkh(
+        &bitcoin::WPubkeyHash::all_zeros(),
+    ));
+    let mut outputs = dest_spks.to_vec();
+    outputs.push(fee_spk.clone());
+    estimate_network_fee(node, &inputs, &outputs)
 }
 
 /// How often the chain watcher reads both nodes, in seconds.
@@ -3277,12 +3576,51 @@ fn serve_guard(bind: &str, has_basic_auth: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_is_loopback, dest_shape_error, engine_call_on, resolve_tor_socks, serve_guard,
-        Dispatch, EngineCmd, ENGINE_CALL_TIMEOUT,
+        bind_is_loopback, dest_shape_error, engine_call_on, parse_listunspent, resolve_tor_socks,
+        serve_guard, split_lookup_electrum, too_many_coins, Dispatch, EngineCmd, Settings,
+        ENGINE_CALL_TIMEOUT, MAX_LOOKUP_COINS,
     };
+    use serde_json::json;
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    #[test]
+    fn the_split_only_electrum_setting_wins_and_falls_back() {
+        let mut s = Settings::default();
+        assert_eq!(split_lookup_electrum(&s), "");
+        s.xbtc_electrum = " swap.example:50001 ".into();
+        assert_eq!(split_lookup_electrum(&s), "swap.example:50001");
+        s.split_electrum = "split.example:50001".into();
+        assert_eq!(split_lookup_electrum(&s), "split.example:50001");
+        s.xbtc_electrum.clear();
+        assert_eq!(split_lookup_electrum(&s), "split.example:50001");
+    }
+
+    #[test]
+    fn an_electrum_listunspent_reply_gives_its_coins() {
+        let t = "ab".repeat(32);
+        let reply = json!([
+            {"tx_hash": t, "tx_pos": 1, "value": 5000, "height": 120},
+            {"tx_hash": t.to_uppercase(), "tx_pos": 0, "value": 7, "height": 0},
+            {"tx_hash": "nothex", "tx_pos": 0},
+            {"tx_hash": t, "tx_pos": -1},
+            {"tx_pos": 2}
+        ]);
+        assert_eq!(
+            parse_listunspent(&reply),
+            vec![(t.clone(), 1), (t.clone(), 0)],
+            "coins in the mempool count; malformed entries are skipped"
+        );
+        assert!(parse_listunspent(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn a_lookup_refuses_an_address_with_too_many_coins() {
+        assert_eq!(too_many_coins(MAX_LOOKUP_COINS), None);
+        let e = too_many_coins(MAX_LOOKUP_COINS + 1).unwrap();
+        assert!(e.contains("101 coins") && e.contains("txid:vout"), "{e}");
+    }
 
     #[test]
     fn dest_shape_error_catches_silent_payment_forms_case_and_hrp_insensitively() {
