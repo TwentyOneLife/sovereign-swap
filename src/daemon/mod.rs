@@ -71,6 +71,8 @@ const SCAN_JOB_TTL: Duration = Duration::from_secs(1800);
 /// when the scan + classify finished, `Some(Err(msg))` on failure. `coins` are the same JSON objects
 /// the old synchronous scan returned.
 struct ScanJob {
+    /// The scope that started it (design 0037 Decision 3): the split token sees only its own.
+    scope: Scope,
     address: String,
     started_at: std::time::Instant,
     done: Option<Result<Vec<Value>, String>>,
@@ -83,9 +85,39 @@ use engine::{
 use reference::Reference;
 use types::NewOffer;
 use wire::{
-    constant_time_eq, load_or_make_seed, load_or_make_token, offer_id_of, path_id, reachable,
-    read_request, reason, valid_id, Request,
+    constant_time_eq, load_or_make_seed, load_or_make_split_token, load_or_make_token, offer_id_of,
+    path_id, reachable, read_request, reason, strict_random_hex, valid_id, Request,
 };
+
+/// Who is calling (design 0037 Decision 1): the operator token opens everything; the split token,
+/// when the operator has enabled one, opens only the split surface ([`on_split_surface`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Operator,
+    Split,
+}
+
+/// The routes the split token may call (design 0037 Decision 1), re-derived from the Split tab's calls
+/// in `src/gui/app.js`. An explicit list: a `/split/` prefix would let in `/split/markers`, which
+/// rescans the funding wallet. Everything else, the page, its assets and `/events` included, is 403.
+fn on_split_surface(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (
+            "POST",
+            "/split/classify"
+                | "/split/scan"
+                | "/split/check-address"
+                | "/split/build"
+                | "/split/submit"
+                | "/split/cancel"
+                | "/split/verify"
+                | "/psbt/ur"
+                | "/psbt/from-ur"
+        ) | ("GET", "/split/status")
+    ) || (matches!(method, "GET" | "DELETE")
+        && path.strip_prefix("/split/scan/").is_some_and(valid_id))
+}
 
 /// The GUI (design 0009), embedded in the binary and served on the loopback API. `index.html` carries
 /// a `__TOKEN__` placeholder the daemon fills with the API token before serving it.
@@ -139,6 +171,9 @@ pub struct Daemon {
     /// present, the page and its assets (which carry the API token) are served only to a browser that
     /// passes HTTP Basic auth, so knowing the onion is no longer enough to reach the swaps.
     basic_auth: Option<(String, String)>,
+    /// The split token (design 0037), present only when `SWAP_SPLIT_TOKEN_FILE` is set. It opens the
+    /// split surface and nothing else; never equal to `token`.
+    split_token: Option<String>,
     /// The per-chain fee-scanner state (design 0013), updated by the scanner threads and read by
     /// GET /status. Present (default, empty) even when no scanner runs, so /status always has the
     /// fields. Scan-only: these are counts and sats, never a key.
@@ -171,8 +206,17 @@ pub struct Daemon {
 
 impl Daemon {
     /// Opens the daemon in `data_dir`: loads `settings.json` (or defaults), loads or creates the API
-    /// token (`token`, mode 600).
+    /// token (`token`, mode 600), and the split token from `SWAP_SPLIT_TOKEN_FILE` when that is set
+    /// and not empty (design 0037).
     pub fn open(data_dir: &Path) -> std::io::Result<Daemon> {
+        let split_token_file = std::env::var_os("SWAP_SPLIT_TOKEN_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::open_with(data_dir, split_token_file.as_deref())
+    }
+
+    /// [`Daemon::open`] with the split token file given directly (`None`: no split token).
+    pub fn open_with(data_dir: &Path, split_token_file: Option<&Path>) -> std::io::Result<Daemon> {
         std::fs::create_dir_all(data_dir)?;
         // Single-writer guard (design 0004): take an exclusive, non-blocking lock on a lockfile in the
         // data dir and hold it for the daemon's life. A second daemon on the same seed and state would
@@ -211,6 +255,17 @@ impl Daemon {
             eprintln!("settings issue: {issue}");
         }
         let token = load_or_make_token(data_dir)?;
+        let split_token = split_token_file.map(load_or_make_split_token).transpose()?;
+        if split_token
+            .as_deref()
+            .is_some_and(|t| constant_time_eq(t.as_bytes(), token.as_bytes()))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the split token equals the API token; it must be a separate secret (design 0037). \
+                 Refusing to start.",
+            ));
+        }
         let basic_auth = match (
             std::env::var("SWAP_USERNAME"),
             std::env::var("SWAP_PASSWORD"),
@@ -228,6 +283,7 @@ impl Daemon {
             events: Arc::new(Mutex::new(Vec::new())),
             reference: Reference::default(),
             basic_auth,
+            split_token,
             scan_btc: Arc::new(Mutex::new(feescan::State::default())),
             scan_xbtc: Arc::new(Mutex::new(feescan::State::default())),
             split: Arc::new(Mutex::new(crate::split::SplitState::load(
@@ -680,6 +736,11 @@ impl Daemon {
                 return self.write_json(&mut stream, code, &json!({"error": "bad request"}))
             }
         };
+        // The split token reaches the split surface only (design 0037 Decision 1). Checked before
+        // anything else, so the page (which carries the API token), its assets and `/events` are 403.
+        if self.scope(&req) == Some(Scope::Split) && !on_split_surface(&req.method, &req.path) {
+            return self.write_json(&mut stream, 403, &json!({"error": "forbidden"}));
+        }
         // Web UI password: when StartOS has set credentials, the page and its assets (which carry the
         // API token) are served only to a Basic-authenticated browser. The API and event stream stay
         // token-gated, and the token is never served without the password, so the whole site is behind
@@ -696,7 +757,7 @@ impl Daemon {
         }
         // The live event stream is a long-lived connection, not a single response.
         if req.method == "GET" && req.path == "/events" {
-            if self.authorized(&req) {
+            if self.scope(&req) == Some(Scope::Operator) {
                 self.serve_events(stream);
             } else {
                 self.write_json(&mut stream, 401, &json!({"error": "unauthorized"}));
@@ -811,11 +872,16 @@ impl Daemon {
     }
 
     fn route(&self, req: &Request) -> (u16, Value) {
-        // Auth first, on every route: a missing or wrong token is 401 before anything else happens.
-        if !self.authorized(req) {
+        // Auth first, on every route: a missing or wrong token is 401 before anything else happens,
+        // and the split token off the split surface is 403 (also refused in `handle`).
+        let Some(scope) = self.scope(req) else {
             return (401, json!({"error": "unauthorized"}));
+        };
+        if scope == Scope::Split && !on_split_surface(&req.method, &req.path) {
+            return (403, json!({"error": "forbidden"}));
         }
         match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/split/status") => (200, self.split_status()),
             ("GET", "/status") => (200, self.status()),
             ("GET", p) if p == "/reference-rate" || p.starts_with("/reference-rate?") => {
                 // `?fresh=1` forces a live fetch (Create-offer form open + Refresh, #254); the bare
@@ -831,17 +897,17 @@ impl Daemon {
             ("POST", "/psbt/from-ur") => self.psbt_from_ur(&req.body),
             ("POST", "/funding/survey") => self.funding_survey(&req.body),
             ("POST", "/split/classify") => self.split_classify(&req.body),
-            ("POST", "/split/scan") => self.split_scan(&req.body),
+            ("POST", "/split/scan") => self.split_scan(scope, &req.body),
             ("GET", p) if p.starts_with("/split/scan/") => {
-                self.get_scan(&p["/split/scan/".len()..])
+                self.get_scan(scope, &p["/split/scan/".len()..])
             }
             ("DELETE", p) if p.starts_with("/split/scan/") => {
-                self.cancel_scan(&p["/split/scan/".len()..])
+                self.cancel_scan(scope, &p["/split/scan/".len()..])
             }
             ("POST", "/split/verify") => self.split_verify(&req.body),
-            ("POST", "/split/build") => self.split_build(&req.body),
-            ("POST", "/split/submit") => self.split_submit(&req.body),
-            ("POST", "/split/cancel") => self.split_cancel(&req.body),
+            ("POST", "/split/build") => self.split_build(scope, &req.body),
+            ("POST", "/split/submit") => self.split_submit(scope, &req.body),
+            ("POST", "/split/cancel") => self.split_cancel(scope, &req.body),
             ("POST", "/split/check-address") => self.split_check_address(&req.body),
             ("POST", "/split/markers") => self.split_markers(),
             ("POST", p)
@@ -904,14 +970,58 @@ impl Daemon {
         }
     }
 
-    fn authorized(&self, req: &Request) -> bool {
-        match req.headers.get("authorization") {
-            Some(h) => {
-                let presented = h.strip_prefix("Bearer ").unwrap_or("");
-                constant_time_eq(presented.as_bytes(), self.token.as_bytes())
-            }
+    /// The caller's scope from its bearer token, or `None` (401). Both tokens are compared on every
+    /// request, in constant time, so timing does not tell which one a guess came close to.
+    fn scope(&self, req: &Request) -> Option<Scope> {
+        let presented = req
+            .headers
+            .get("authorization")
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .unwrap_or("")
+            .as_bytes();
+        let operator = !presented.is_empty() && constant_time_eq(presented, self.token.as_bytes());
+        let split = match &self.split_token {
+            Some(t) => !presented.is_empty() && constant_time_eq(presented, t.as_bytes()),
             None => false,
+        };
+        match (operator, split) {
+            (true, _) => Some(Scope::Operator),
+            (false, true) => Some(Scope::Split),
+            (false, false) => None,
         }
+    }
+
+    /// Whether `scope` may see split job `job_id` (design 0037 Decision 3): the operator sees every job,
+    /// the split token only the jobs it built.
+    fn job_visible(&self, scope: Scope, job_id: &str) -> bool {
+        scope == Scope::Operator || self.split.lock().unwrap().is_public(job_id)
+    }
+
+    /// `GET /split/status` (design 0037 Decision 2): what the public split page needs, from caches only
+    /// (no node call): each chain's height and whether its node answers, the markers a Build could
+    /// reserve now, and whether the fast Electrum lookup is set. Nothing about offers or funding.
+    fn split_status(&self) -> Value {
+        let chains = self.chains.lock().unwrap();
+        let chain = |k: &str| match chains.get(k) {
+            Some(c) => json!({"answers": true, "height": c.height}),
+            None => json!({"answers": false, "height": null}),
+        };
+        let (btc, xbtc) = (chain("btc"), chain("xbtc"));
+        drop(chains);
+        let markers_available = {
+            let mut st = self.split.lock().unwrap();
+            st.expire(unix_now(), crate::split::MARKER_RESERVATION_SECS);
+            st.pool.available_count()
+        };
+        let electrum_lookup = {
+            let st = self.state.lock().unwrap();
+            !split_lookup_electrum(&st.settings).is_empty()
+        };
+        json!({
+            "chains": {"btc": btc, "xbtc": xbtc},
+            "markers_available": markers_available,
+            "electrum_lookup": electrum_lookup,
+        })
     }
 
     /// Whether the request carries the correct HTTP Basic credentials. Compared in constant time
@@ -1546,7 +1656,7 @@ impl Daemon {
         )
     }
 
-    fn split_scan(&self, body: &[u8]) -> (u16, Value) {
+    fn split_scan(&self, scope: Scope, body: &[u8]) -> (u16, Value) {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "body must be JSON"}));
         };
@@ -1609,13 +1719,16 @@ impl Daemon {
         // a scan id; the GUI polls GET /split/scan/{id}. The fast checks above (address, txindex) have
         // already run, so the job only fails on a transport error, surfaced through the job status.
         let address = address.to_owned();
-        let scan_id = new_job_id();
+        let Some(scan_id) = new_job_id() else {
+            return (503, json!({"error": "could not read the random source"}));
+        };
         {
             let mut jobs = self.scans.lock().unwrap();
             jobs.retain(|_, j| j.done.is_none() || j.started_at.elapsed() < SCAN_JOB_TTL);
             jobs.insert(
                 scan_id.clone(),
                 ScanJob {
+                    scope,
                     address: address.clone(),
                     started_at: Instant::now(),
                     done: None,
@@ -1636,6 +1749,12 @@ impl Daemon {
         (202, json!({ "scan_id": scan_id, "status": "scanning" }))
     }
 
+    /// Whether `scope` may see scan `scan_id`: the operator sees every scan, the split token its own.
+    fn scan_visible(&self, scope: Scope, scan_id: &str) -> bool {
+        matches!(self.scans.lock().unwrap().get(scan_id),
+            Some(j) if scope == Scope::Operator || j.scope == Scope::Split)
+    }
+
     /// A connection to the BTC (Blake2b) node from the current settings, for the scan's progress and
     /// cancel (design 0033).
     fn xbtc_client(&self) -> Option<crate::rpc::Client> {
@@ -1654,7 +1773,12 @@ impl Daemon {
     /// Poll an async coin-scan job (#206): `{status:"scanning", progress}` while it runs (progress is
     /// the percent the node reports, design 0033), `{status:"done", coins}` when finished,
     /// `{status:"error", error}` on failure, or 404 for an unknown or expired id.
-    fn get_scan(&self, scan_id: &str) -> (u16, Value) {
+    fn get_scan(&self, scope: Scope, scan_id: &str) -> (u16, Value) {
+        // Another scope's scan does not exist for this caller (design 0037 Decision 3); checked before
+        // the node-wide `scantxoutset status` below.
+        if !self.scan_visible(scope, scan_id) {
+            return (404, json!({"error": "unknown or expired scan"}));
+        }
         let running =
             matches!(self.scans.lock().unwrap().get(scan_id), Some(j) if j.done.is_none());
         // Asked outside the lock: the node may take a moment, and the scan thread writes the result.
@@ -1682,8 +1806,10 @@ impl Daemon {
 
     /// Cancel a running coin-scan job (design 0033): `scantxoutset abort` on the node, and the job
     /// ends as an error "cancelled". The node runs one scan at a time, so this is the one running.
-    fn cancel_scan(&self, scan_id: &str) -> (u16, Value) {
-        if !matches!(self.scans.lock().unwrap().get(scan_id), Some(j) if j.done.is_none()) {
+    fn cancel_scan(&self, scope: Scope, scan_id: &str) -> (u16, Value) {
+        if !self.scan_visible(scope, scan_id)
+            || !matches!(self.scans.lock().unwrap().get(scan_id), Some(j) if j.done.is_none())
+        {
             return (404, json!({"error": "no running scan with that id"}));
         }
         let aborted = self
@@ -1702,7 +1828,7 @@ impl Daemon {
     /// SHA-Coin(s) + our marker (consumed into the fee, design 0035), persists the exact transaction as
     /// a job, and returns it to sign.
     /// We co-sign the marker only at `/split/submit`, after checking the signed tx is the one we built.
-    fn split_build(&self, body: &[u8]) -> (u16, Value) {
+    fn split_build(&self, scope: Scope, body: &[u8]) -> (u16, Value) {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "body must be JSON"}));
         };
@@ -2001,7 +2127,9 @@ impl Daemon {
             let (job_id, marker) = {
                 let mut st = self.split.lock().unwrap();
                 st.expire(now, crate::split::MARKER_RESERVATION_SECS);
-                let job_id = new_job_id();
+                let Some(job_id) = new_job_id() else {
+                    return (503, json!({"error": "could not read the random source"}));
+                };
                 let Some(m) = st.pool.reserve(&job_id, now) else {
                     let _ = st.save(&self.data_dir.join("split.json"));
                     return (
@@ -2009,6 +2137,9 @@ impl Daemon {
                         json!({"error": "no lendable Blake2b-Coin marker available; fund the swap wallet"}),
                     );
                 };
+                if scope == Scope::Split {
+                    st.mark_public(&job_id);
+                }
                 (job_id, m)
             };
             match crate::split::prepare_input(&xbtc, fork_height, &marker.txid, marker.vout) {
@@ -2026,7 +2157,7 @@ impl Daemon {
                 }
                 Err(e) => {
                     let mut st = self.split.lock().unwrap();
-                    st.pool.release(&job_id);
+                    st.release_job(&job_id);
                     return (502, json!({"error": format!("marker: {e}")}));
                 }
             }
@@ -2119,7 +2250,7 @@ impl Daemon {
                 Ok(v) => v,
                 Err(err) => {
                     let mut st = self.split.lock().unwrap();
-                    st.pool.release(&job_id);
+                    st.release_job(&job_id);
                     let _ = st.save(&self.data_dir.join("split.json"));
                     return err;
                 }
@@ -2327,13 +2458,18 @@ impl Daemon {
 
     /// `POST /split/cancel {job_id}`: end a job before broadcast and return its marker to the pool at
     /// once, instead of holding it for the full reservation time.
-    fn split_cancel(&self, body: &[u8]) -> (u16, Value) {
+    fn split_cancel(&self, scope: Scope, body: &[u8]) -> (u16, Value) {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "body must be JSON"}));
         };
         let Some(job_id) = req["job_id"].as_str() else {
             return (422, json!({"error": "job_id required"}));
         };
+        // Another scope's job answers exactly as an unknown one (design 0037 Decision 3), before
+        // the node is asked anything.
+        if !self.job_visible(scope, job_id) {
+            return (404, json!({"error": UNKNOWN_JOB_TO_CANCEL}));
+        }
         let (xn, xu, xp, xca, tor) = {
             let s = &self.state.lock().unwrap().settings;
             (
@@ -2360,10 +2496,7 @@ impl Daemon {
     /// left to expire, and the change is tainted if its submit completes.
     fn cancel_split_job(&self, job_id: &str, xbtc: &Client) -> Result<(), (u16, Value)> {
         let refused = |e| match e {
-            crate::split::CancelRefused::Unknown => (
-                404,
-                json!({"error": "no open job with this id (it expired, was cancelled or was broadcast)"}),
-            ),
+            crate::split::CancelRefused::Unknown => (404, json!({"error": UNKNOWN_JOB_TO_CANCEL})),
             crate::split::CancelRefused::Submitting => (
                 409,
                 json!({"error": "this job is being submitted now and cannot be cancelled"}),
@@ -2472,13 +2605,19 @@ impl Daemon {
         let _ = st.save(&self.data_dir.join("split.json"));
     }
 
-    fn split_submit(&self, body: &[u8]) -> (u16, Value) {
+    fn split_submit(&self, scope: Scope, body: &[u8]) -> (u16, Value) {
         let Ok(req) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "body must be JSON"}));
         };
         let (Some(job_id), Some(signed)) = (req["job_id"].as_str(), req["psbt"].as_str()) else {
             return (422, json!({"error": "job_id and psbt required"}));
         };
+        // Another scope's job answers exactly as an unknown one (design 0037 Decision 3). Checked
+        // before `begin_submit`, so a public caller can neither learn of an operator job from a 409
+        // nor hold up its submit.
+        if !self.job_visible(scope, job_id) {
+            return (410, json!({"error": UNKNOWN_JOB_TO_SUBMIT}));
+        }
         // While the submit runs the job cannot be cancelled: its marker may be on its way to the
         // network, and returning it to the pool would lend a spent coin.
         if !self.split.lock().unwrap().begin_submit(job_id) {
@@ -2493,7 +2632,7 @@ impl Daemon {
         let (expected, marker, owned_inputs, user_signs_marker) = {
             let st = self.split.lock().unwrap();
             let Some(expected) = st.job(job_id).map(str::to_owned) else {
-                return (410, json!({"error": "unknown or expired job"}));
+                return (410, json!({"error": UNKNOWN_JOB_TO_SUBMIT}));
             };
             let Some(marker) = st.pool.reserved_marker(job_id) else {
                 return (410, json!({"error": "no marker reserved for this job"}));
@@ -3378,12 +3517,18 @@ fn unix_now() -> u64 {
 }
 
 /// A random split job id (8 bytes of /dev/urandom, hex).
-fn new_job_id() -> String {
-    use std::io::Read;
-    let mut b = [0u8; 8];
-    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
-    b.to_hex_string(Case::Lower)
+/// A split job or scan id: 128 random bits, or `None` if the OS random source cannot be read (design
+/// 0037 Decision 3). Fails closed: an id that ignored a read error would be all zeros, the same for
+/// every job, and a public caller could then act on another caller's job.
+fn new_job_id() -> Option<String> {
+    strict_random_hex(16).ok()
 }
+
+/// What an unknown split job answers, also given for another scope's job, so the two cannot be told
+/// apart (design 0037 Decision 3).
+const UNKNOWN_JOB_TO_SUBMIT: &str = "unknown or expired job";
+const UNKNOWN_JOB_TO_CANCEL: &str =
+    "no open job with this id (it expired, was cancelled or was broadcast)";
 
 /// The bitcoin `Network` a node serves, from `getblockchaininfo` (so addresses are parsed for the right
 /// network).
@@ -3588,6 +3733,40 @@ mod tests {
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    /// Design 0037 Decision 3: a scan the operator started does not exist for the split token, for
+    /// both poll and cancel, while the operator still sees it. Checked on finished scans, so no node
+    /// is involved; the visibility check runs before any node call either way.
+    #[test]
+    fn the_split_token_sees_only_its_own_scans() {
+        use super::{Daemon, ScanJob, Scope};
+        let dir = std::env::temp_dir().join(format!("sovswap-scanscope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = Daemon::open_with(&dir, Some(&dir.join("split_token"))).unwrap();
+        for (id, scope) in [("opscan", Scope::Operator), ("pubscan", Scope::Split)] {
+            d.scans.lock().unwrap().insert(
+                id.to_owned(),
+                ScanJob {
+                    scope,
+                    address: "a".into(),
+                    started_at: Instant::now(),
+                    done: Some(Ok(vec![])),
+                },
+            );
+        }
+        let unknown = d.get_scan(Scope::Split, "nosuch");
+        assert_eq!(unknown.0, 404);
+        assert_eq!(d.get_scan(Scope::Split, "opscan"), unknown);
+        assert_eq!(d.get_scan(Scope::Split, "pubscan").0, 200);
+        assert_eq!(d.get_scan(Scope::Operator, "opscan").0, 200);
+        assert_eq!(d.get_scan(Scope::Operator, "pubscan").0, 200);
+        assert_eq!(
+            d.cancel_scan(Scope::Split, "opscan"),
+            d.cancel_scan(Scope::Split, "nosuch")
+        );
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_split_only_electrum_setting_wins_and_falls_back() {

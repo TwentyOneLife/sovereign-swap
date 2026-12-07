@@ -1,6 +1,7 @@
 //! HTTP/1.1 request parsing, the auth token, and small wire utilities for the daemon API.
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
@@ -175,11 +176,53 @@ pub(crate) fn random_hex(bytes: usize) -> String {
 /// Compares in time independent of how many leading bytes match, so the token cannot be guessed by
 /// timing. Unequal lengths still run a full pass over the presented bytes.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
+    // The length difference is kept whole: truncated to a byte, lengths 256 apart compared equal,
+    // so an empty header matched a 256-byte secret.
+    let mut diff = a.len() ^ b.len();
     for (i, &byte) in a.iter().enumerate() {
-        diff |= byte ^ b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(byte ^ b.get(i).copied().unwrap_or(0));
     }
     diff == 0
+}
+
+/// The shortest split token accepted from a file (design 0037): a hand-written short one would be
+/// guessable. A generated one is 64 hex characters.
+const MIN_SPLIT_TOKEN_LEN: usize = 32;
+
+/// Load the split token from `path`, or create one there: 32 random bytes as hex, mode 600, written
+/// only if the file does not exist yet. Fails closed: an unreadable random source, a short token or an
+/// unwritable file is an error, never a weak token.
+pub(crate) fn load_or_make_split_token(path: &Path) -> std::io::Result<String> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let t = existing.trim().to_owned();
+        if t.len() < MIN_SPLIT_TOKEN_LEN || t.bytes().any(|b| !b.is_ascii_graphic()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the split token in {} must be at least {MIN_SPLIT_TOKEN_LEN} printable characters",
+                    path.display()
+                ),
+            ));
+        }
+        return Ok(t);
+    }
+    let token = strict_random_hex(32)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(token.as_bytes())?;
+    Ok(token)
+}
+
+/// `bytes` random bytes as hex, or an error if the OS random source cannot be read in full.
+pub(crate) fn strict_random_hex(bytes: usize) -> std::io::Result<String> {
+    let mut buf = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf.to_hex_string(Case::Lower))
 }
 
 /// An id we will echo into a path or a response: hex-ish, bounded, no path tricks.
@@ -277,6 +320,53 @@ mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_time_eq_keeps_the_whole_length_difference() {
+        let long = vec![b'a'; 256];
+        assert!(
+            !constant_time_eq(b"", &long),
+            "lengths 256 apart once compared equal"
+        );
+        assert!(!constant_time_eq(&long, b""));
+        let mut longer = long.clone();
+        longer.extend(vec![0u8; 256]);
+        assert!(!constant_time_eq(&longer, &long));
+        assert!(constant_time_eq(&long, &long.clone()));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+    }
+
+    #[test]
+    fn the_split_token_file_is_made_once_private_and_refused_when_weak() {
+        let dir = std::env::temp_dir().join(format!("sovswap-splittoken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("split_token");
+        let made = load_or_make_split_token(&path).unwrap();
+        assert_eq!(made.len(), 64);
+        assert!(made.bytes().all(|b| b.is_ascii_hexdigit()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(
+            load_or_make_split_token(&path).unwrap(),
+            made,
+            "loaded, not remade"
+        );
+        for weak in [
+            "",
+            "short",
+            &"a".repeat(31),
+            &format!("{} b", "a".repeat(40)),
+        ] {
+            std::fs::write(&path, weak).unwrap();
+            assert!(load_or_make_split_token(&path).is_err(), "{weak:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::collections::VecDeque;
     use std::io;
     use std::time::{Duration, Instant};
