@@ -6,6 +6,7 @@
 //! the pure-logic regtest cannot reach. Needs BTC_BITCOIND + XBTC_BITCOIND; skips otherwise.
 
 mod common;
+mod tls_fixtures;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -1022,20 +1023,31 @@ fn split_several_coins_per_job_through_the_daemon() {
 
 /// A canned Electrum server: every connection gets `listunspent` as the answer to each request line.
 /// Stands in for Shulcrum, which the forked regtest pair needs (stock Fulcrum refuses the Blake2b
-/// headers) and CI does not have (design 0033, test plan). Returns the port.
-fn canned_electrum(listunspent: Value) -> u16 {
+/// headers) and CI does not have (design 0033, test plan). It speaks TLS with the minted `cert`, as a
+/// StartOS Shulcrum does only TLS. Returns the port.
+fn canned_electrum(cert: &tls_fixtures::Minted, listunspent: Value) -> u16 {
     use std::io::BufRead;
+    use std::sync::Arc;
+    let config = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(cert.chain.clone(), cert.key.clone_key())
+            .unwrap(),
+    );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let reply = listunspent.clone();
+            let config = Arc::clone(&config);
             std::thread::spawn(move || {
-                let mut writer = stream.try_clone().unwrap();
-                for line in std::io::BufReader::new(stream)
-                    .lines()
-                    .map_while(Result::ok)
-                {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = std::io::BufReader::new(rustls::StreamOwned::new(conn, stream));
+                loop {
+                    let mut line = String::new();
+                    if tls.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
                     let Ok(req) = serde_json::from_str::<Value>(&line) else {
                         break;
                     };
@@ -1044,7 +1056,11 @@ fn canned_electrum(listunspent: Value) -> u16 {
                         _ => Value::Null,
                     };
                     let out = json!({"id": req["id"], "result": result}).to_string() + "\n";
-                    if writer.write_all(out.as_bytes()).is_err() {
+                    let w = tls.get_mut();
+                    if w.write_all(out.as_bytes())
+                        .and_then(|()| w.flush())
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1088,12 +1104,16 @@ fn an_address_is_looked_up_through_electrum() {
         .find(|o| o["value"].as_f64() == Some(0.001))
         .map(|o| o["n"].as_u64().unwrap())
         .unwrap();
-    let port = canned_electrum(json!([
-        {"tx_hash": sha, "tx_pos": 0, "value": 1, "height": 1},
-        {"tx_hash": post, "tx_pos": 0, "value": 1, "height": 200},
-        {"tx_hash": "ab".repeat(32), "tx_pos": 0, "value": 50_000, "height": 150},
-        {"tx_hash": elsewhere, "tx_pos": elsewhere_vout, "value": 100_000, "height": 200}
-    ]));
+    let cert = tls_fixtures::mint();
+    let port = canned_electrum(
+        &cert,
+        json!([
+            {"tx_hash": sha, "tx_pos": 0, "value": 1, "height": 1},
+            {"tx_hash": post, "tx_pos": 0, "value": 1, "height": 200},
+            {"tx_hash": "ab".repeat(32), "tx_pos": 0, "value": 50_000, "height": 150},
+            {"tx_hash": elsewhere, "tx_pos": elsewhere_vout, "value": 100_000, "height": 200}
+        ]),
+    );
 
     let relay = RelayServer::new(RelayConfig::default())
         .spawn("127.0.0.1:0")
@@ -1107,15 +1127,17 @@ fn an_address_is_looked_up_through_electrum() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // The split-only setting: the lookup uses the canned server while the swap engine keeps reading
-    // from the node (xbtc_electrum stays empty).
+    // from the node (xbtc_electrum stays empty). Over ssl://, verified against the node's Root CA
+    // setting; the regtest node itself is plain http, so the CA serves only the lookup here.
     let settings = format!(
         r#"{{"btc_node":"http://127.0.0.1:{bp}","xbtc_node":"http://127.0.0.1:{xp}","relays":["{relay}"],
             "signer":"hot","btc_conf":1,"xbtc_conf":1,"margin_blocks":2,
             "btc_rpc_user":"u","btc_rpc_pass":"p","xbtc_rpc_user":"u","xbtc_rpc_pass":"p",
             "fee_enabled":true,"fee_xbtc_address":"{fee_addr}","split_fork_height":{FORK},
-            "split_electrum":"127.0.0.1:{port}"}}"#,
+            "split_electrum":"ssl://127.0.0.1:{port}","xbtc_rpc_ca":{ca}}}"#,
         bp = btc.rpc_port,
         xp = xbtc.rpc_port,
+        ca = json!(cert.ca_pem),
     );
     std::fs::write(dir.join("settings.json"), settings).unwrap();
     let (addr, token) = Daemon::open(&dir).unwrap().spawn().unwrap();

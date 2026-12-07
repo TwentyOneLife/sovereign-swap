@@ -102,4 +102,7 @@ main path.
   endpoint read only by the split service, so an operator can make Find fast and keep the swap engine
   reading from the node. Empty falls back to `xbtc_electrum`, which also moves the swap engine's BTC
   (Blake2b) reads and broadcasts to that server (design 0016), then to the node scan. Owner decision,
-  2026-12-07. The daemon regtest sets only `split_electrum`.
+  2026-12-07. The daemon regtest sets only `split_electrum`. A StartOS Shulcrum speaks only TLS, so the
+  setting takes `ssl://host:port`; the certificate is checked against the BTC (Blake2b) node's Root CA
+  on the LAN, or the onion vouches for it over Tor (design 0016, Transport). The daemon regtest runs
+  the lookup over TLS with a minted CA.

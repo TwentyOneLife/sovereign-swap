@@ -82,15 +82,19 @@ impl Endpoint {
     }
 
     fn server_name(&self) -> Result<ServerName<'static>, RpcError> {
-        // An IP literal is verified against the certificate's IP SAN (the StartOS LAN cert carries
-        // one); a name is sent as itself. rustls omits SNI for an IP, as it should.
-        if let Ok(ip) = self.host.parse::<std::net::IpAddr>() {
-            Ok(ServerName::IpAddress(IpAddr::from(ip)))
-        } else {
-            ServerName::try_from(self.host.clone()).map_err(|_| {
-                RpcError::Config(format!("not a valid TLS server name: {}", self.host))
-            })
-        }
+        tls_server_name(&self.host)
+    }
+}
+
+/// The TLS server name for `host`. An IP literal is verified against the certificate's IP SAN (the
+/// StartOS LAN cert carries one); a name is sent as itself. rustls omits SNI for an IP, as it should.
+/// Shared with the Electrum client (design 0016).
+pub(crate) fn tls_server_name(host: &str) -> Result<ServerName<'static>, RpcError> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        Ok(ServerName::IpAddress(IpAddr::from(ip)))
+    } else {
+        ServerName::try_from(host.to_owned())
+            .map_err(|_| RpcError::Config(format!("not a valid TLS server name: {host}")))
     }
 }
 
@@ -422,8 +426,8 @@ fn read_err(e: std::io::Error) -> RpcError {
 /// Builds the TLS client config. With a CA, verify the chain and the name/IP against it (the LAN
 /// case). Without one, for an onion, accept the presented certificate but still verify the handshake
 /// signature, since Tor already authenticates the endpoint. A non-onion HTTPS without a CA is
-/// rejected before this is reached.
-fn build_tls(ca: Option<&str>, onion: bool) -> Result<ClientConfig, RpcError> {
+/// rejected here. Shared with the Electrum client (design 0016).
+pub(crate) fn build_tls(ca: Option<&str>, onion: bool) -> Result<ClientConfig, RpcError> {
     let provider = Arc::new(ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

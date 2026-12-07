@@ -1,12 +1,13 @@
 //! Electrum protocol client for the E1 `ChainBackend` (design 0016). A line-delimited JSON-RPC client
-//! over TCP, optionally through a SOCKS5 proxy for a Tor onion, mirroring `rpc.rs`'s transport. The
+//! over TCP or TLS (`ssl://`), optionally through a SOCKS5 proxy for a Tor onion, mirroring `rpc.rs`'s
+//! transport and reusing its TLS rules. The
 //! `ElectrumBackend` that implements `ChainBackend` on top of this client lands next (see 0016); this
 //! module is the self-contained, unit-testable core: the client and the `scripthash` primitive.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
@@ -17,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::htlc::{extract_preimage, Contract};
 use crate::node::{ChainBackend, NodeError};
+use crate::rpc::{build_tls, is_onion, tls_server_name, RpcError};
 use crate::socks::socks5_connect;
 use crate::swap::{FeeState, LockView, SpendView};
 
@@ -33,17 +35,133 @@ pub fn scripthash(script: &ScriptBuf) -> String {
     bytes[..].to_lower_hex_string()
 }
 
+/// An Electrum endpoint as a setting names it (design 0016, Transport): `host:port` or
+/// `tcp://host:port` for plain TCP, `ssl://host:port` for TLS. The host is lowercased and a trailing
+/// root dot dropped, so an onion cannot dodge the Tor route by case or an FQDN dot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+}
+
+impl Endpoint {
+    pub fn is_onion(&self) -> bool {
+        is_onion(&self.host)
+    }
+}
+
+/// Parses an Electrum endpoint setting. The one parser for the engine's read backend and the split
+/// lookup, so a setting means the same in both.
+pub fn parse_endpoint(setting: &str) -> Result<Endpoint, String> {
+    let s = setting.trim();
+    let (tls, rest) = if let Some(r) = s.strip_prefix("ssl://") {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix("tcp://") {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let bad = || format!("an Electrum endpoint is host:port or ssl://host:port, not {s:?}");
+    let (host, port) = rest.rsplit_once(':').ok_or_else(bad)?;
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(bad)?;
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains('/') {
+        return Err(bad());
+    }
+    Ok(Endpoint { host, port, tls })
+}
+
+/// The socket under the line framing: plain TCP, or TLS over it.
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            Conn::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            Conn::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Tls(s) => s.flush(),
+        }
+    }
+}
+
 /// A minimal Electrum (ElectrumX / Fulcrum / Shulcrum) JSON-RPC client over a single socket. One call
 /// writes one line and reads one line; a `Mutex` serialises calls so the id/response stay paired.
 pub struct ElectrumClient {
-    stream: Mutex<BufReader<TcpStream>>,
+    stream: Mutex<BufReader<Conn>>,
     next_id: AtomicU64,
 }
 
 impl ElectrumClient {
-    /// Connects to `host:port` directly, or through `socks` (a SOCKS5 proxy, as a Tor onion needs).
-    /// Plain TCP, framed by newlines; TLS for a clearnet LAN server is a later step (design 0016).
+    /// Opens `endpoint` (design 0016, Transport). An onion is dialled through `tor_socks`. For
+    /// `ssl://`, `ca` is the PEM Root CA to verify a LAN server against (the chain's node Root CA); an
+    /// onion with no CA accepts the certificate, as the node RPC does, and a LAN `ssl://` with no CA
+    /// is refused here rather than downgraded.
+    pub fn open(endpoint: &Endpoint, tor_socks: &str, ca: Option<&str>) -> Result<Self, NodeError> {
+        let onion = endpoint.is_onion();
+        let ca = ca.map(str::trim).filter(|c| !c.is_empty());
+        let tls = if endpoint.tls {
+            if !onion && ca.is_none() {
+                return Err(NodeError::Rpc(RpcError::Config(
+                    "ssl:// on the LAN needs the node's Root CA to verify the Electrum server"
+                        .to_owned(),
+                )));
+            }
+            Some(Arc::new(build_tls(ca, onion).map_err(NodeError::Rpc)?))
+        } else {
+            None
+        };
+        let socks = onion.then_some(tor_socks);
+        let tcp = Self::dial(&endpoint.host, endpoint.port, socks)?;
+        let conn = match tls {
+            None => Conn::Plain(tcp),
+            Some(config) => {
+                let name = tls_server_name(&endpoint.host).map_err(NodeError::Rpc)?;
+                let client = rustls::ClientConnection::new(config, name)
+                    .map_err(|e| NodeError::Rpc(RpcError::Tls(e.to_string())))?;
+                Conn::Tls(Box::new(rustls::StreamOwned::new(client, tcp)))
+            }
+        };
+        Ok(Self {
+            stream: Mutex::new(BufReader::new(conn)),
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Connects to `host:port` over plain TCP, directly or through `socks` (a SOCKS5 proxy, as a Tor
+    /// onion needs). The test and regtest path; settings go through [`ElectrumClient::open`].
     pub fn connect(host: &str, port: u16, socks: Option<&str>) -> Result<Self, NodeError> {
+        let tcp = Self::dial(host, port, socks)?;
+        Ok(Self {
+            stream: Mutex::new(BufReader::new(Conn::Plain(tcp))),
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// The TCP socket, with the per-call read timeout set before any TLS wraps it.
+    fn dial(host: &str, port: u16, socks: Option<&str>) -> Result<TcpStream, NodeError> {
         let stream = match socks {
             Some(proxy) => socks5_connect(proxy, host, port, CONNECT_TIMEOUT)
                 .map_err(|e| NodeError::Unexpected(format!("electrum socks connect: {e}")))?,
@@ -60,10 +178,10 @@ impl ElectrumClient {
         stream
             .set_read_timeout(Some(CALL_TIMEOUT))
             .map_err(|e| NodeError::Unexpected(e.to_string()))?;
-        Ok(Self {
-            stream: Mutex::new(BufReader::new(stream)),
-            next_id: AtomicU64::new(1),
-        })
+        stream
+            .set_write_timeout(Some(CALL_TIMEOUT))
+            .map_err(|e| NodeError::Unexpected(e.to_string()))?;
+        Ok(stream)
     }
 
     /// One JSON-RPC call: write a single request line, read one response line. A JSON-RPC `error`
@@ -73,9 +191,9 @@ impl ElectrumClient {
         let mut line = json!({"id": id, "method": method, "params": params}).to_string();
         line.push('\n');
         let mut guard = self.stream.lock().expect("electrum lock");
-        guard
-            .get_mut()
-            .write_all(line.as_bytes())
+        let conn = guard.get_mut();
+        conn.write_all(line.as_bytes())
+            .and_then(|()| conn.flush())
             .map_err(|e| NodeError::Unexpected(format!("electrum write: {e}")))?;
         // Read until the reply carrying our id arrives, skipping any server-pushed notification: a
         // subscription (e.g. blockchain.headers.subscribe) pushes updates as id-less messages, which
@@ -110,6 +228,19 @@ pub struct ElectrumBackend {
 }
 
 impl ElectrumBackend {
+    /// Opens an Electrum endpoint for `network` (see [`ElectrumClient::open`]).
+    pub fn open(
+        endpoint: &Endpoint,
+        tor_socks: &str,
+        ca: Option<&str>,
+        network: Network,
+    ) -> Result<Self, NodeError> {
+        Ok(Self {
+            client: ElectrumClient::open(endpoint, tor_socks, ca)?,
+            network,
+        })
+    }
+
     /// Connects to an Electrum server for `network`, directly or through a SOCKS proxy (Tor onion).
     pub fn connect(
         host: &str,

@@ -43,9 +43,24 @@ Confirmations: Electrum returns a block `height` per entry, not a confirmation c
 bitcoind's `confirmations`).
 
 ## Transport
-Plain TCP, line-framed JSON-RPC, one request/one response line, reusing `crate::socks::socks5_connect`
-for an onion (Tor authenticates the endpoint). TLS for a clearnet LAN Electrum (rustls is already a
-dep) is a **follow-up**; regtest and Tor both work over plain TCP first.
+Line-framed JSON-RPC, one request/one response line, reusing `crate::socks::socks5_connect` for an
+onion. Plain TCP came first (regtest, and a server that offers it).
+
+**TLS (added 2026-12-07).** A StartOS Electrum server (Fulcrum, Shulcrum) is reachable only over TLS,
+on the LAN and on its onion alike, so the endpoint says which transport it wants:
+
+- `host:port` or `tcp://host:port`: plain TCP, as before.
+- `ssl://host:port`: TLS, with the node RPC's rustls stack and rules (design 0011), not a copy:
+  - On the LAN the certificate is verified against the chain's node Root CA (`btc_rpc_ca` for
+    `btc_electrum`; `xbtc_rpc_ca` for `xbtc_electrum` and `split_electrum`), including the IP SAN.
+    That ties the Electrum server to the node's StartOS, which is where both run in our setup and
+    what spares a third CA setting. A LAN `ssl://` with no CA is refused when the client opens,
+    never silently downgraded.
+  - On an onion the certificate is accepted and the handshake signature still verified: Tor already
+    authenticates the endpoint (the same `OnionCertVerifier` as the RPC).
+
+One parser (`electrum::parse_endpoint`) serves the engine's read backend and the split lookup, so a
+setting means the same thing in both places.
 
 ## Build order (this is E1, split for safe review)
 1. **This PR , client core + scripthash.** The `ElectrumClient` (connect direct/SOCKS, `call`) and the
@@ -55,7 +70,7 @@ dep) is a **follow-up**; regtest and Tor both work over plain TCP first.
    `backend()` selection behind config, then **regtest-verified against our own Fulcrum/Shulcrum**
    (the gate: index a contract, read a header, fund+confirm+spend a lock, read it back through the
    Electrum path, and match what `ChainNode` reports for the same swap).
-3. Later: TLS transport; E3 watch-only descriptors; E2 user-held signing.
+3. Later: E3 watch-only descriptors; E2 user-held signing. (TLS transport: done, see Transport.)
 
 ## Why this is open core, not private
 E1 is protocol-level chain access, not the commercial hosting layer. It stays in the AGPL core; the
