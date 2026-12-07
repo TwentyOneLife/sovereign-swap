@@ -619,22 +619,29 @@ fn first_push(script: &bitcoin::Script) -> Option<Vec<u8>> {
     })
 }
 
-/// Build the UNSIGNED separating PSBT for the lent-marker move. Constructed directly (NOT via a funding
-/// wallet), so it can mix inputs from two owners - the user's SHA-Coin(s) and our lent Blake2b-Coin
+/// The part of a split's network fee the user pays: what the transaction needs at the chosen rate
+/// (`needed_sat`) beyond what the consumed marker (`marker_sat`) already pays. Usually nothing: a
+/// 300-sat marker pays a two-output split in full up to about 1.35 sat/vB (design 0035).
+pub fn user_network_fee_sat(needed_sat: u64, marker_sat: u64) -> u64 {
+    needed_sat.saturating_sub(marker_sat)
+}
+
+/// Build the UNSIGNED separating PSBT with a consumed marker (design 0035). Constructed directly (NOT via
+/// a funding wallet), so it can mix inputs from two owners - the user's SHA-Coin(s) and our Blake2b-Coin
 /// marker - which `walletcreatefundedpsbt` on one wallet cannot. Every input carries `witness_utxo`.
-/// Three outputs, in order: (a) the user's separated value to `dest`, the SHA value minus the project
-/// fee and the network fee; (b) the project fee (0.5% of the SHA value, charged in XBT on the Blake2b
-/// side) to `fee_addr`, ours; (c) the marker FULLY recovered to `marker_change`, ours - the marker is
-/// lent, never given away.
-/// The user pays the network fee out of their own output. The invariant (>=1 Blake2b-Coin, >=1 SHA-Coin)
-/// is re-checked, so a bad call cannot produce a replayable transaction. The user signs their input
-/// first; we co-sign only the marker last (daemon `/split/submit`). Returns the base64 PSBT.
+/// Two outputs, in order: (a) the user's separated value to `dest`, the SHA value minus the project fee
+/// and the user's part of the network fee; (b) the project fee (0.5% of the SHA value, charged in XBT
+/// on the Blake2b side) to `fee_addr`, ours. There is no marker change: the marker's whole value goes to
+/// the network fee, so no output of ours links one user's split to the next.
+/// `needed_fee_sat` is the network fee the transaction needs at the chosen rate; the user pays only
+/// [`user_network_fee_sat`] of it. The invariant (>=1 Blake2b-Coin, >=1 SHA-Coin) is re-checked, so a
+/// bad call cannot produce a replayable transaction. The user signs their input first; we co-sign only
+/// the marker last (daemon `/split/submit`). Returns the base64 PSBT.
 pub fn build_split_psbt(
     inputs: &[PreparedInput],
     dest: &Address,
     fee_addr: &Address,
-    marker_change: &Address,
-    network_fee_sat: u64,
+    needed_fee_sat: u64,
 ) -> Result<String, SplitError> {
     let plan = validate_split_inputs(&inputs.iter().map(|i| i.input.clone()).collect::<Vec<_>>())?;
     let marker_sum: u64 = inputs
@@ -642,6 +649,7 @@ pub fn build_split_psbt(
         .filter(|i| i.input.kind == CoinKind::Blake2bCoin)
         .map(|i| i.input.value_sat)
         .sum();
+    let network_fee_sat = user_network_fee_sat(needed_fee_sat, marker_sum);
     // Every output must clear dust, or the node refuses the transaction only after the user has
     // signed it on their device (2026-12-04, `dust-nonanchor`). Refuse here, before anything is signed.
     let min_coin_sat = min_split_value_sat(
@@ -665,12 +673,6 @@ pub fn build_split_psbt(
             plan.fee_sat,
             fee_addr.script_pubkey(),
             Some(min_coin_sat),
-        ),
-        (
-            "the recovered marker",
-            marker_sum,
-            marker_change.script_pubkey(),
-            None,
         ),
     ] {
         let dust_sat = dust_limit_sat(&spk);
@@ -713,10 +715,6 @@ pub fn build_split_psbt(
             TxOut {
                 value: Amount::from_sat(plan.fee_sat),
                 script_pubkey: fee_addr.script_pubkey(),
-            },
-            TxOut {
-                value: Amount::from_sat(marker_sum),
-                script_pubkey: marker_change.script_pubkey(),
             },
         ],
     };
@@ -892,13 +890,24 @@ pub fn survey_wallet<S: TxSource>(
 /// an abandoned job cannot hold or drain the pool. An hour is ample for signing a PSBT out of band.
 pub const MARKER_RESERVATION_SECS: u64 = 3600;
 
-/// The smallest coin the pool lends as a marker. The marker returns in full as change, so it must clear
-/// that output's dust limit (546 sats at most, for a legacy change address) with a margin. Below this a
-/// marker would fail every build, and as the pool lends the smallest marker first it would block it.
-pub const MIN_MARKER_SAT: u64 = 1_000;
+/// The smallest coin the pool uses as a marker: 294 sats, the smallest output a refill can create to a
+/// native segwit address. The marker is consumed into the network fee (design 0035), so an input has no
+/// dust limit of its own; a marker smaller than the fee a split needs only means the user pays the rest.
+pub const MIN_MARKER_SAT: u64 = 294;
 
-/// A Blake2b-Coin we lend as the separating marker. It is RECOVERED as change by the builder (never
-/// given away), so a marker is a modest UTXO from our own mining.
+/// The largest coin the pool uses as a marker. A consumed marker goes whole to the network fee, so a
+/// big coin of the funding wallet, if ever chosen, would be burned. This bounds what one split can cost
+/// the service to 1,000 sats (the size of the markers made before design 0035; refills are about 300).
+/// A larger coin is never a marker: it stays in the wallet for refills.
+pub const MAX_MARKER_SAT: u64 = 1_000;
+
+/// Whether a coin's value is in the marker range, [`MIN_MARKER_SAT`] to [`MAX_MARKER_SAT`].
+pub fn marker_sized(value_sat: u64) -> bool {
+    (MIN_MARKER_SAT..=MAX_MARKER_SAT).contains(&value_sat)
+}
+
+/// A Blake2b-Coin from our own mining, spent as the separating marker. Its whole value goes to the
+/// split's network fee (design 0035), so each split uses up one marker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marker {
     pub txid: String,
@@ -915,9 +924,10 @@ pub struct TaintedChange;
 /// rules the marker scheme needs:
 /// (1) a marker is reserved to at most ONE job at a time and a reservation EXPIRES after
 /// [`MARKER_RESERVATION_SECS`], so a user who never broadcasts cannot hold or drain the pool; and
-/// (2) the change a split returns to us is NEVER reused as a future marker - otherwise every user's
-/// split would spend the previous one's change, chaining all users into one common-input cluster.
-/// Markers come only from our mining; their recovered change is tainted and sequestered.
+/// (2) no output of a split is ever reused as a future marker - otherwise every user's split would
+/// spend a coin of the previous one, chaining all users into one common-input cluster. Splits made
+/// before design 0035 returned the marker as change, and those txids stay tainted; since then a split
+/// returns none, and the daemon's scan skips the fee address. Markers come only from our mining.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct MarkerPool {
     available: Vec<Marker>,
@@ -928,12 +938,12 @@ pub struct MarkerPool {
 impl MarkerPool {
     /// Add a marker from our mining. Refused if the coin is the change of a previous split. Returns
     /// whether it was newly added (idempotent for a coin already held or reserved).
-    /// A coin under [`MIN_MARKER_SAT`] is not added (`Ok(false)`).
+    /// A coin outside the marker range ([`marker_sized`]) is not added (`Ok(false)`).
     pub fn add_marker(&mut self, m: Marker) -> Result<bool, TaintedChange> {
         if self.is_tainted(&m.txid) {
             return Err(TaintedChange);
         }
-        if m.value_sat < MIN_MARKER_SAT || self.holds(&m.txid, m.vout) {
+        if !marker_sized(m.value_sat) || self.holds(&m.txid, m.vout) {
             return Ok(false);
         }
         self.available.push(m);
@@ -952,9 +962,10 @@ impl MarkerPool {
     }
 
     /// Reserve a marker for `job_id` (idempotent: the same job keeps its marker). `None` if the pool is
-    /// empty. Call [`MarkerPool::expire`] first to reclaim stale reservations. Lends the SMALLEST
-    /// marker of at least [`MIN_MARKER_SAT`]: its size does not matter to the split, and big coins stay
-    /// free for other uses.
+    /// empty. Call [`MarkerPool::expire`] first to reclaim stale reservations. Uses the SMALLEST
+    /// marker in the marker range ([`marker_sized`]): the marker is consumed into the fee, so the
+    /// smallest costs the service least. A coin outside the range (one held from before the range
+    /// existed) is never chosen.
     pub fn reserve(&mut self, job_id: &str, now: u64) -> Option<Marker> {
         if let Some((m, _)) = self.reserved.get(job_id) {
             return Some(m.clone());
@@ -963,7 +974,7 @@ impl MarkerPool {
             .available
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.value_sat >= MIN_MARKER_SAT)
+            .filter(|(_, m)| marker_sized(m.value_sat))
             .min_by_key(|(_, m)| m.value_sat)
             .map(|(i, _)| i)?;
         let m = self.available.remove(i);
@@ -1008,12 +1019,11 @@ impl MarkerPool {
     }
 
     /// The job broadcast its split: the marker is spent on-chain, so drop the reservation WITHOUT
-    /// returning it to the pool, and taint the split's change `change_txid` so the recovered coin can
-    /// never become a future marker (privacy). Returns the consumed marker.
-    /// The change is tainted even when the reservation is already gone (cancelled or expired while
-    /// the broadcast was in flight): the split happened, so its change must never be lent.
-    pub fn consume(&mut self, job_id: &str, change_txid: String) -> Option<Marker> {
-        self.tainted.insert(change_txid);
+    /// returning it to the pool. Returns the consumed marker. Since design 0035 a split returns no
+    /// marker change, so nothing is tainted: the tainted set only keeps the change of earlier splits.
+    /// The service fee output is kept out of the pool by address instead (the daemon's marker scan
+    /// skips every coin paid to a configured fee address).
+    pub fn consume(&mut self, job_id: &str) -> Option<Marker> {
         self.reserved.remove(job_id).map(|(m, _)| m)
     }
 
@@ -1030,7 +1040,7 @@ impl MarkerPool {
     pub fn available_count(&self) -> usize {
         self.available
             .iter()
-            .filter(|m| m.value_sat >= MIN_MARKER_SAT)
+            .filter(|m| marker_sized(m.value_sat))
             .count()
     }
     pub fn tainted_count(&self) -> usize {
@@ -1207,9 +1217,9 @@ impl SplitState {
     }
 
     /// Whether the marker scan should look at this funding-wallet coin: not split change, not already
-    /// in the pool, not known to be no marker, and at least [`MIN_MARKER_SAT`].
+    /// in the pool, not known to be no marker, and in the marker range ([`marker_sized`]).
     pub fn marker_candidate(&self, txid: &str, vout: u32, value_sat: u64) -> bool {
-        value_sat >= MIN_MARKER_SAT
+        marker_sized(value_sat)
             && !self.pool.is_tainted(txid)
             && !self.pool.holds(txid, vout)
             && !self.not_markers.contains(&format!("{txid}:{vout}"))
@@ -1260,13 +1270,13 @@ impl SplitState {
         self.drop_job(job_id);
     }
 
-    /// The job's marker was spent on-chain: drop the job and taint its change (via the pool) so the
-    /// recovered coin never becomes a future marker. Returns the consumed marker.
-    pub fn finish_job(&mut self, job_id: &str, change_txid: String) -> Option<Marker> {
+    /// The job's marker was spent on-chain: drop the job and its reservation. Returns the consumed
+    /// marker. No taint entry (design 0035): the split has no marker change.
+    pub fn finish_job(&mut self, job_id: &str) -> Option<Marker> {
         self.jobs.remove(job_id);
         self.daemon_inputs.remove(job_id);
         self.user_signed_markers.remove(job_id);
-        self.pool.consume(job_id, change_txid)
+        self.pool.consume(job_id)
     }
 }
 
@@ -1532,14 +1542,15 @@ mod tests {
     }
 
     #[test]
-    fn build_lays_out_dest_fee_and_recovered_marker() {
+    fn build_lays_out_dest_and_fee_and_consumes_the_marker() {
         use std::str::FromStr;
+        // A 300-sat marker, a split that needs 500: the marker pays 300, the user the other 200.
         let inputs = [
             prepared(1, CoinKind::ShaCoin, 1_000_000),
-            prepared(2, CoinKind::Blake2bCoin, 10_000),
+            prepared(2, CoinKind::Blake2bCoin, 300),
         ];
-        let net_fee = 500;
-        let b64 = build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), net_fee).unwrap();
+        let needed = 500;
+        let b64 = build_split_psbt(&inputs, &addr(3), &addr(4), needed).unwrap();
         let psbt = Psbt::from_str(&b64).unwrap();
         // Every input carries witness_utxo (so an out-of-band signer can sign).
         assert_eq!(psbt.inputs.len(), 2);
@@ -1549,18 +1560,19 @@ mod tests {
         );
         assert_eq!(
             psbt.inputs[1].witness_utxo.as_ref().unwrap().value,
-            Amount::from_sat(10_000)
+            Amount::from_sat(300)
         );
-        // dest = sha - fee - network_fee; fee to us; marker recovered IN FULL.
+        // Two outputs: dest = sha - fee - the user's share; the fee to us; no marker change.
         let fee = project_fee_sat(1_000_000, FEE_BPS);
         let out = &psbt.unsigned_tx.output;
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0].value, Amount::from_sat(1_000_000 - fee - net_fee));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].value, Amount::from_sat(1_000_000 - fee - 200));
         assert_eq!(out[0].script_pubkey, spk(3));
         assert_eq!(out[1].value, Amount::from_sat(fee));
         assert_eq!(out[1].script_pubkey, spk(4));
-        assert_eq!(out[2].value, Amount::from_sat(10_000));
-        assert_eq!(out[2].script_pubkey, spk(5));
+        // The whole marker and the user's share are the network fee, exactly what was needed.
+        let outputs: u64 = out.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(1_000_000 + 300 - outputs, needed);
         // Segwit v0 inputs also carry non_witness_utxo (BIP174 / hardware-signer compatibility).
         assert!(psbt.inputs[0].non_witness_utxo.is_some());
         assert!(psbt.inputs[1].non_witness_utxo.is_some());
@@ -1587,7 +1599,7 @@ mod tests {
             prepared_spk(0x14, p2pkh, CoinKind::ShaCoin, 1_000_000), // legacy user coin
             prepared_spk(0x20, p2tr, CoinKind::Blake2bCoin, 10_000), // taproot marker
         ];
-        let b64 = build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).unwrap();
+        let b64 = build_split_psbt(&inputs, &addr(3), &addr(4), 500).unwrap();
         let psbt = Psbt::from_str(&b64).unwrap();
         // Legacy input: non_witness_utxo only.
         assert!(psbt.inputs[0].non_witness_utxo.is_some());
@@ -1600,7 +1612,7 @@ mod tests {
     #[test]
     fn build_refuses_without_a_marker() {
         let inputs = [prepared(1, CoinKind::ShaCoin, 1_000_000)];
-        assert!(build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).is_err());
+        assert!(build_split_psbt(&inputs, &addr(3), &addr(4), 500).is_err());
     }
 
     fn marker_of(n: u8, value_sat: u64) -> Marker {
@@ -1612,28 +1624,31 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_lends_the_smallest_marker_of_at_least_the_minimum() {
+    fn the_pool_uses_the_smallest_marker_in_the_marker_range() {
         let mut p = MarkerPool::default();
-        p.add_marker(marker_of(1, 50_000)).unwrap();
-        p.add_marker(marker_of(2, 1_000)).unwrap();
-        p.add_marker(marker_of(3, 4_600)).unwrap();
-        // Under the minimum: not added, so never lent.
-        assert_eq!(p.add_marker(marker_of(4, 999)), Ok(false));
+        p.add_marker(marker_of(1, 1_000)).unwrap();
+        p.add_marker(marker_of(2, 300)).unwrap();
+        p.add_marker(marker_of(3, 600)).unwrap();
+        // Under the minimum, or over the maximum: not added, so never consumed. A big coin of the
+        // funding wallet must never be burned as a split's network fee.
+        assert_eq!(p.add_marker(marker_of(4, 293)), Ok(false));
+        assert_eq!(p.add_marker(marker_of(5, 1_001)), Ok(false));
+        assert_eq!(p.add_marker(marker_of(6, 50_000)), Ok(false));
         assert_eq!(p.available_count(), 3);
-        assert_eq!(p.reserve("a", 0).unwrap().value_sat, 1_000);
-        assert_eq!(p.reserve("b", 0).unwrap().value_sat, 4_600);
-        assert_eq!(p.reserve("c", 0).unwrap().value_sat, 50_000);
+        assert_eq!(p.reserve("a", 0).unwrap().value_sat, 300);
+        assert_eq!(p.reserve("b", 0).unwrap().value_sat, 600);
+        assert_eq!(p.reserve("c", 0).unwrap().value_sat, 1_000);
         assert!(p.reserve("d", 0).is_none());
     }
 
     #[test]
     fn a_discarded_marker_does_not_come_back() {
         let mut p = MarkerPool::default();
-        p.add_marker(marker_of(1, 1_000)).unwrap();
-        p.add_marker(marker_of(2, 2_000)).unwrap();
-        assert_eq!(p.reserve("a", 0).unwrap().value_sat, 1_000);
+        p.add_marker(marker_of(1, 500)).unwrap();
+        p.add_marker(marker_of(2, 1_000)).unwrap();
+        assert_eq!(p.reserve("a", 0).unwrap().value_sat, 500);
         p.discard("a");
-        assert_eq!(p.reserve("b", 0).unwrap().value_sat, 2_000);
+        assert_eq!(p.reserve("b", 0).unwrap().value_sat, 1_000);
         assert_eq!(p.available_count(), 0);
     }
 
@@ -1668,24 +1683,16 @@ mod tests {
     }
 
     #[test]
-    fn split_change_is_tainted_even_after_the_reservation_is_gone() {
-        // A cancel or expiry while the broadcast was in flight must not let the change become a marker.
+    fn finishing_after_a_cancel_adds_no_taint_entry() {
+        // Design 0035: a split has no marker change, so finishing a job taints nothing, also when the
+        // reservation was already gone (cancelled or expired while the broadcast was in flight).
         let mut st = SplitState::default();
         st.pool.add_marker(marker_of(1, 1_000)).unwrap();
         st.pool.reserve("a", 0).unwrap();
         st.set_job("a", "00".to_owned());
         st.cancel_job("a").unwrap();
-        let change = format!("{:064x}", 9);
-        assert!(st.finish_job("a", change.clone()).is_none());
-        assert_eq!(
-            st.pool.add_marker(Marker {
-                txid: change,
-                vout: 2,
-                value_sat: 1_000
-            }),
-            Err(TaintedChange)
-        );
-        assert_eq!(st.pool.tainted_count(), 1);
+        assert!(st.finish_job("a").is_none());
+        assert_eq!(st.pool.tainted_count(), 0);
     }
 
     #[test]
@@ -1730,7 +1737,7 @@ mod tests {
             prepared(1, CoinKind::ShaCoin, 39_000),
             prepared(2, CoinKind::Blake2bCoin, 10_000),
         ];
-        let err = build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).unwrap_err();
+        let err = build_split_psbt(&inputs, &addr(3), &addr(4), 500).unwrap_err();
         assert!(matches!(
             err,
             SplitError::BelowDust {
@@ -1748,23 +1755,49 @@ mod tests {
             prepared(1, CoinKind::ShaCoin, 58_601),
             prepared(2, CoinKind::Blake2bCoin, 10_000),
         ];
-        build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).unwrap();
+        build_split_psbt(&inputs, &addr(3), &addr(4), 500).unwrap();
     }
 
     #[test]
-    fn build_refuses_a_dust_marker() {
+    fn the_user_pays_only_the_fee_the_marker_does_not_cover() {
+        assert_eq!(user_network_fee_sat(220, 300), 0);
+        assert_eq!(user_network_fee_sat(300, 300), 0);
+        assert_eq!(user_network_fee_sat(500, 300), 200);
+        assert_eq!(user_network_fee_sat(500, 0), 500);
+    }
+
+    #[test]
+    fn a_marker_that_covers_the_fee_costs_the_user_nothing() {
+        use std::str::FromStr;
+        let inputs = [
+            prepared(1, CoinKind::ShaCoin, 1_000_000),
+            prepared(2, CoinKind::Blake2bCoin, 300),
+        ];
+        let psbt =
+            Psbt::from_str(&build_split_psbt(&inputs, &addr(3), &addr(4), 222).unwrap()).unwrap();
+        let fee = project_fee_sat(1_000_000, FEE_BPS);
+        assert_eq!(
+            psbt.unsigned_tx.output[0].value,
+            Amount::from_sat(1_000_000 - fee)
+        );
+        // The marker overpays the 222 needed by 78 sats; that is the service's cost, not the user's.
+        let outputs: u64 = psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .map(|o| o.value.to_sat())
+            .sum();
+        assert_eq!(1_000_000 + 300 - outputs, 300);
+    }
+
+    #[test]
+    fn a_marker_below_output_dust_is_still_a_valid_input() {
+        // Since the marker is consumed there is no change output for it to be dust in.
         let inputs = [
             prepared(1, CoinKind::ShaCoin, 1_000_000),
             prepared(2, CoinKind::Blake2bCoin, 200),
         ];
-        let err = build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).unwrap_err();
-        assert!(matches!(
-            err,
-            SplitError::BelowDust {
-                min_coin_sat: None,
-                ..
-            }
-        ));
+        build_split_psbt(&inputs, &addr(3), &addr(4), 500).unwrap();
     }
 
     #[test]
@@ -1773,7 +1806,7 @@ mod tests {
             prepared(1, CoinKind::ShaCoin, 1_000),
             prepared(2, CoinKind::Blake2bCoin, 10_000),
         ];
-        assert!(build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 10_000).is_err());
+        assert!(build_split_psbt(&inputs, &addr(3), &addr(4), 10_000).is_err());
     }
 
     // ---- P5: submit validation ----
@@ -1798,7 +1831,7 @@ mod tests {
             prepared(1, CoinKind::ShaCoin, 1_000_000), // user input (prev txid 00..01)
             prepared(2, CoinKind::Blake2bCoin, 10_000), // marker (prev txid 00..02)
         ];
-        let b64 = build_split_psbt(&inputs, &addr(3), &addr(4), &addr(5), 500).unwrap();
+        let b64 = build_split_psbt(&inputs, &addr(3), &addr(4), 500).unwrap();
         let psbt: Psbt = b64.parse().unwrap();
         let expected = serialize_hex(&psbt.unsigned_tx);
         let marker = psbt.unsigned_tx.input[1].previous_output;
@@ -1849,7 +1882,6 @@ mod tests {
             ],
             &addr(6),
             &addr(4),
-            &addr(5),
             500,
         )
         .unwrap();
@@ -2008,7 +2040,7 @@ mod tests {
         Marker {
             txid: format!("{n:064x}"),
             vout: 0,
-            value_sat: 10_000,
+            value_sat: 1_000,
         }
     }
 
@@ -2052,24 +2084,19 @@ mod tests {
     }
 
     #[test]
-    fn a_split_change_is_never_reusable_as_a_marker() {
-        let mut pool = MarkerPool::default();
-        pool.add_marker(marker(1)).unwrap();
-        pool.reserve("job", 0).unwrap();
-        // The job broadcast; its change (say the tx 00..0f) is now tainted.
+    fn the_change_of_an_earlier_split_stays_refused() {
+        // Splits made before design 0035 returned the marker as change; a saved pool keeps those txids
+        // tainted, and they are still refused as markers.
         let change = format!("{:064x}", 0x0f);
-        pool.consume("job", change.clone()).unwrap();
-        assert_eq!(pool.reserved_count(), 0);
-        assert_eq!(
-            pool.available_count(),
-            0,
-            "a consumed marker does not return"
-        );
-        // Trying to feed that change back as a marker is refused.
+        let mut pool: MarkerPool = serde_json::from_value(serde_json::json!({
+            "available": [], "reserved": {}, "tainted": [change.clone()]
+        }))
+        .unwrap();
+        assert_eq!(pool.tainted_count(), 1);
         let recycled = Marker {
             txid: change,
-            vout: 1,
-            value_sat: 9_500,
+            vout: 2,
+            value_sat: 1_000,
         };
         assert_eq!(pool.add_marker(recycled), Err(TaintedChange));
     }
@@ -2145,33 +2172,28 @@ mod tests {
     }
 
     #[test]
-    fn finishing_a_job_drops_it_and_taints_the_change() {
+    fn finishing_a_job_consumes_the_marker_and_taints_nothing() {
         let mut st = SplitState::default();
         st.pool.add_marker(marker(1)).unwrap();
         st.pool.reserve("job", 0).unwrap();
         st.set_job("job", "bb".to_owned());
-        let change = format!("{:064x}", 0xfe);
-        st.finish_job("job", change.clone()).unwrap();
+        assert_eq!(st.finish_job("job").unwrap(), marker(1));
         assert_eq!(st.job("job"), None);
+        assert_eq!(st.pool.reserved_count(), 0);
         assert_eq!(
             st.pool.available_count(),
             0,
             "consumed marker does not return"
         );
-        let recycled = Marker {
-            txid: change,
-            vout: 0,
-            value_sat: 9_000,
-        };
-        assert_eq!(st.pool.add_marker(recycled), Err(TaintedChange));
+        assert_eq!(st.pool.tainted_count(), 0);
     }
 
     #[test]
     fn a_marker_spent_outside_a_split_leaves_the_pool() {
         let mut pool = MarkerPool::default();
-        pool.add_marker(marker_of(1, 50_000)).unwrap();
-        pool.add_marker(marker_of(2, 50_000)).unwrap();
-        pool.add_marker(marker_of(3, 1_000)).unwrap();
+        pool.add_marker(marker_of(1, 1_000)).unwrap();
+        pool.add_marker(marker_of(2, 1_000)).unwrap();
+        pool.add_marker(marker_of(3, 500)).unwrap();
         pool.reserve("job", 0).unwrap(); // the smallest, marker 3
                                          // Marker 2 was swept out of the wallet; marker 3 is held by a job and not listed as free.
         let unspent: HashSet<(String, u32)> = [(format!("{:064x}", 1), 0)].into_iter().collect();

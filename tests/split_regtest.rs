@@ -168,17 +168,29 @@ fn split_core_against_real_forked_nodes() {
         "a mirrored SHA-Coin is not a valid marker"
     );
     verify_marker(&btc.rpc, &blake).expect("the Blake2b-Coin is a valid marker (absent on SHA256)");
+    // Design 0035: the marker is consumed into the fee, so it is a marker-sized coin split off the
+    // Blake2b coinbase, not the coinbase itself (that would pay its whole value as fee).
+    let (marker_txid, marker_vout) =
+        xbtc.split_off_marker(&xbtc.wallet(), &blake, &xbtc.new_bech32_address(), 300);
+    verify_marker(&btc.rpc, &marker_txid).expect("a child of a Blake2b-Coin is a valid marker");
     // Kind is DERIVED on-chain (no caller tag).
     let user_sha = prepare_input(&xbtc.rpc, FORK, &core_sha, 0).unwrap();
     assert_eq!(user_sha.input.kind, CoinKind::ShaCoin);
-    let marker = prepare_input(&xbtc.rpc, FORK, &blake, 0).unwrap();
+    let marker = prepare_input(&xbtc.rpc, FORK, &marker_txid, marker_vout).unwrap();
     assert_eq!(marker.input.kind, CoinKind::Blake2bCoin);
+    assert_eq!(marker.input.value_sat, 300);
+    let user_value = user_sha.input.value_sat;
     let parse = |s: String| bitcoin::Address::from_str(&s).unwrap().assume_checked();
     let dest = parse(xbtc.new_bech32_address());
     let fee_addr = parse(xbtc.new_bech32_address());
-    let marker_change = parse(xbtc.new_bech32_address());
-    let psbt =
-        build_split_psbt(&[user_sha, marker], &dest, &fee_addr, &marker_change, 2_000).unwrap();
+    let needed = 2_000;
+    let psbt = build_split_psbt(&[user_sha, marker], &dest, &fee_addr, needed).unwrap();
+    // Two outputs (separated value, service fee), no marker change; the marker and the user's share
+    // together pay exactly the fee needed.
+    let unsigned = bitcoin::Psbt::from_str(&psbt).unwrap().unsigned_tx;
+    assert_eq!(unsigned.output.len(), 2);
+    let out_sum: u64 = unsigned.output.iter().map(|o| o.value.to_sat()).sum();
+    assert_eq!(user_value + 300 - out_sum, needed);
     // User (Core wallet) signs their SHA-Coin input; then we (Knots wallet) co-sign the marker + finalize.
     let user_signed = btc
         .wallet()
@@ -236,7 +248,7 @@ fn split_core_against_real_forked_nodes() {
         .collect();
     let sep = verify_separation(&vin, confirmations, |t| exists_on_node(&btc.rpc, t)).unwrap();
     assert!(sep.separated, "the Blake2b-Coin input is absent on SHA256");
-    assert_eq!(sep.sha256_only_input.as_deref(), Some(blake.as_str()));
+    assert_eq!(sep.sha256_only_input.as_deref(), Some(marker_txid.as_str()));
     assert!(sep.deep_enough && sep.is_final());
 }
 
