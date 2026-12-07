@@ -32,6 +32,39 @@ const SPEND_CONF_TARGET: u16 = 3;
 /// = 14.1 sat/vB), rounded up, so a chain with no estimator keeps a safe, near-unchanged fee.
 const FALLBACK_SPEND_RATE_SAT_VB: u64 = 15;
 
+/// Blocks to target when estimating a lock's fee rate (design 0036): the same conservative 3-block
+/// estimate as a claim or refund, because a late lock eats into the counterparty's timelock window.
+pub const LOCK_CONF_TARGET: u16 = 3;
+
+/// The highest rate (sat/vB) the node's estimate may set for a lock on `chain` (design 0036, owner
+/// 2026-12-05): 100 on BTC (SHA256), 50 on BTC (Blake2b). In a true fee spike the lock waits rather
+/// than paying without limit on the user's behalf. The configured floor and the node's minimum relay
+/// rate are not capped: the first is the operator's own choice, the second the least a node accepts.
+pub fn lock_fee_cap_sat_vb(chain: Chain) -> u64 {
+    match chain {
+        Chain::Btc => 100,
+        Chain::Xbtc => 50,
+    }
+}
+
+/// The rate (sat/vB) a lock pays (design 0036): the node's estimate (capped at `cap`), never below the
+/// configured `floor` nor the node's minimum relay rate `mempool_min`. On a chain that cannot estimate
+/// this is the floor, which was the fixed rate before. A floor of 0 keeps its old meaning: no rate is
+/// given and the funding wallet estimates by itself.
+pub fn lock_fee_rate_sat_vb(
+    floor: u64,
+    estimate: Option<u64>,
+    mempool_min: Option<u64>,
+    cap: u64,
+) -> u64 {
+    if floor == 0 {
+        return 0;
+    }
+    floor
+        .max(estimate.map_or(0, |e| e.min(cap)))
+        .max(mempool_min.unwrap_or(0))
+}
+
 /// Default period between re-announcements of our own live offers (design 0020 decision 2). A relay's
 /// bounded store (design 0020 phase 1) can evict an offer under a flood; nothing re-publishes it today
 /// (not even a reconnect, which only re-subscribes), so a peer that subscribes after the eviction never
@@ -297,6 +330,11 @@ pub struct Record {
     /// rules. Absent in older records, hence `serde(default)`.
     #[serde(default)]
     pub spend_fee_sat: Option<u64>,
+    /// The rate (sat/vB) our lock was funded at (design 0036), for the swap detail. `None` when the
+    /// funding wallet chose it (a configured rate of 0) or the user's own wallet funds the lock
+    /// (output-only). Absent in older records, hence `serde(default)`.
+    #[serde(default)]
+    pub lock_fee_rate_sat_vb: Option<u64>,
     /// Whether this swap is user-held (0027): its claim/refund keys and the maker's secret belong to
     /// the user, not the engine, so the engine parks the claim/refund for the user to sign instead of
     /// signing locally. FIXED when the swap is created (from `Config::user_held_spends` then), NOT
@@ -1329,6 +1367,22 @@ impl<T: Transport> Engine<T> {
         Ok(())
     }
 
+    /// Our lock's fee (design 0036): the rate it was funded at and its fee in sats (the rate times the
+    /// signed lock's vsize, as the funding wallet computes it). `None` before the lock is signed, or
+    /// when the rate was not ours to choose.
+    pub fn lock_fee(&self, id: [u8; 16]) -> Option<(u64, u64)> {
+        let r = self.records.iter().find(|r| r.swap.id == id)?;
+        let rate = r.lock_fee_rate_sat_vb?;
+        let vsize = r.funding.as_ref()?.vsize() as u64;
+        Some((rate, rate * vsize))
+    }
+
+    /// The node's current 2-block fee estimate (sat/vB) for `chain`, shown beside a lock's own rate so
+    /// a user can see whether it is falling behind (design 0036).
+    pub fn fee_estimate_sat_vb(&self, chain: Chain) -> Option<u64> {
+        self.backend(chain).estimate_fee_sat_vb(2)
+    }
+
     /// The unsigned funding PSBT a swap is parked on, for the user to sign (E2, design 0017); `None`
     /// when the swap is not awaiting a funding signature.
     pub fn pending_lock_psbt(&self, id: [u8; 16]) -> Option<String> {
@@ -2009,6 +2063,7 @@ impl<T: Transport> Engine<T> {
             fee: None,
             received_fee: None,
             spend_fee_sat: None,
+            lock_fee_rate_sat_vb: None,
             // 0027: fixed at creation from the config, never read live, so a later gate flip does not
             // change how this swap settles. The commitments were already sourced from the user's
             // bundle (or the engine's keys) above, consistently with this flag.
@@ -2516,10 +2571,22 @@ impl<T: Transport> Engine<T> {
                         Some(FeeTamper::Underpay(sat)) => (Amount::from_sat(*sat), dest),
                         None => (amount, dest),
                     });
+                    // Design 0036: the node's 3-block estimate, between the configured floor (and
+                    // the node's minimum relay rate) and the chain's cap.
+                    let lock_rate = lock_fee_rate_sat_vb(
+                        self.config.funding_fee_rate(own_chain),
+                        self.backend(own_chain)
+                            .estimate_fee_sat_vb(LOCK_CONF_TARGET),
+                        self.nodes[&own_chain].mempool_min_fee_sat_vb(),
+                        lock_fee_cap_sat_vb(own_chain),
+                    );
+                    let output_only = self.nodes[&own_chain].is_output_only();
+                    self.records[i].lock_fee_rate_sat_vb =
+                        (lock_rate > 0 && !output_only).then_some(lock_rate);
                     match self.nodes[&own_chain].fund(
                         own_contract,
                         lock_amount,
-                        self.config.funding_fee_rate(own_chain),
+                        lock_rate,
                         self.config.policy.funding_minconf(own_chain),
                         other,
                         fee.as_ref().map(|(a, dest)| (*a, dest)),
@@ -2713,6 +2780,29 @@ mod tests {
     use crate::fee::FeeRates;
     use crate::swap::Role;
     use bitcoin::Amount;
+
+    #[test]
+    fn the_lock_rate_follows_the_estimate_between_floor_and_cap() {
+        use super::{lock_fee_cap_sat_vb, lock_fee_rate_sat_vb};
+        use crate::swap::Chain;
+        assert_eq!(lock_fee_cap_sat_vb(Chain::Btc), 100);
+        assert_eq!(lock_fee_cap_sat_vb(Chain::Xbtc), 50);
+        // No estimate (a quiet chain): the floor, which was the fixed rate before.
+        assert_eq!(lock_fee_rate_sat_vb(2, None, None, 50), 2);
+        assert_eq!(lock_fee_rate_sat_vb(2, None, Some(1), 50), 2);
+        // An estimate above the floor wins; one below it does not.
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(5), Some(1), 50), 5);
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(1), Some(1), 50), 2);
+        // The cap bounds the estimate only.
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(300), Some(1), 50), 50);
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(300), Some(1), 100), 100);
+        assert_eq!(lock_fee_rate_sat_vb(80, Some(300), None, 50), 80);
+        // The node's minimum relay rate is never undercut, even above the cap.
+        assert_eq!(lock_fee_rate_sat_vb(2, None, Some(4), 50), 4);
+        assert_eq!(lock_fee_rate_sat_vb(2, Some(300), Some(70), 50), 70);
+        // A configured 0 still leaves the rate to the funding wallet.
+        assert_eq!(lock_fee_rate_sat_vb(0, Some(30), Some(4), 50), 0);
+    }
 
     #[test]
     fn a_leg_below_the_minimum_trade_owes_no_fee_output_107() {

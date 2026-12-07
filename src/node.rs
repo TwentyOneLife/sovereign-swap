@@ -910,6 +910,18 @@ impl ChainNode {
         ))
     }
 
+    /// The node's minimum relay rate (`mempoolminfee`) in sat/vB, rounded up; `None` if it cannot be
+    /// read. A lock under it would not even enter the mempool (design 0036).
+    pub fn mempool_min_fee_sat_vb(&self) -> Option<u64> {
+        let btc_per_kvb = self
+            .rpc
+            .call("getmempoolinfo", json!([]))
+            .ok()?
+            .get("mempoolminfee")?
+            .as_f64()?;
+        Some((btc_per_kvb * 100_000.0).ceil() as u64)
+    }
+
     /// Funds and signs a lock of `amount` in `contract` from the funding wallet, from inputs with at
     /// least `minconf` confirmations, refusing inputs that are still spendable on `other_chain`.
     /// Nothing is broadcast.

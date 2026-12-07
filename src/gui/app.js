@@ -1211,7 +1211,14 @@ async function fillSwapDetail(id, box) {
             ? `Voluntary fee: -${fmtSats(vfee)} ${chainTag(ownChain)} (to the protocol fee address)`
             : "Voluntary fee: none",
         ) +
-        row("Funding miner fee: set by your wallet (you sign the funding transaction)") +
+        // Design 0036: the lock's rate and fee when the node chose it, beside the chain's estimate now,
+        // so a lock that is falling behind is visible.
+        row(
+          s.lock_fee_rate_sat_vb != null
+            ? `Funding miner fee: about ${fmtSats(s.lock_fee_sat)} ${chainTag(ownChain)} at ${s.lock_fee_rate_sat_vb} sat/vB` +
+              (s.lock_fee_estimate_sat_vb != null ? ` (the chain's estimate now: ${s.lock_fee_estimate_sat_vb} sat/vB)` : "")
+            : "Funding miner fee: set by your wallet (you sign the funding transaction)",
+        ) +
         row(
           `You receive: ~<strong>${fmtSats(youRecv)} ${chainTag(cpChain)}</strong> (the counter-leg, less a small claim miner fee)`,
         ) +

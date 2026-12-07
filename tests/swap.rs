@@ -247,6 +247,27 @@ fn swap_maker_sells_xbtc() {
     let Some(w) = World::start() else { return };
     let (mut maker, mut taker) = w.parties(Chain::Xbtc);
     w.run(&mut maker, &mut taker, 30, always, false, both(Phase::Done));
+    // Design 0036: a regtest node cannot estimate, so each lock pays the configured floor (2 sat/vB),
+    // and the recorded fee is that rate times the lock's size, as the funding wallet paid it.
+    for (party, chain) in [(&mut maker, Chain::Xbtc), (&mut taker, Chain::Btc)] {
+        let id = party.engine().swaps().next().unwrap().id;
+        let (rate, fee) = party
+            .engine()
+            .lock_fee(id)
+            .expect("the lock's rate is recorded");
+        assert_eq!(rate, 2);
+        let history = party.engine().history();
+        let txid = history["swaps"][0]["our_lock_txid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tx = w.node(chain).call("getrawtransaction", json!([txid, 2]));
+        let paid = (tx["fee"].as_f64().unwrap() * 1e8).round() as u64;
+        assert!(
+            paid.abs_diff(fee) <= 2 * rate,
+            "recorded {fee} sats, the lock paid {paid}"
+        );
+    }
 }
 
 /// The full voluntary-fee path (design 0010): a fee-bearing offer, both sides pay a silent payment
