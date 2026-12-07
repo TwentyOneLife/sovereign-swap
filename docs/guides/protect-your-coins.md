@@ -49,6 +49,19 @@ non-custodial: you sign on your own device, and we only ever sign our own marker
 5. **Confirm.** After 12 BTC (Blake2b) confirmations, press Verify. It proves the move can never be
    replayed. Your BTC (SHA256) coin is now safe to spend as normal.
 
+## Several coins in one job
+
+The address field and the coin field each take a list, one per line. Every pre-fork coin at each
+address is included, up to 20 coins in one job. Give one destination to send them all there, or one
+destination per source to pair them in order: the first source to the first destination, and so on.
+Any other count is refused with a warning. Each destination receives its coins' value less its share of
+the fee, in proportion to value, and the Build step shows each share. A small coin that is too small to
+protect on its own can ride along with a larger one.
+
+One job puts all its coins into one transaction, so on BTC (Blake2b) anyone can see that they belong
+together, whatever the destinations. BTC (SHA256) is not affected. To keep coins apart, protect them in
+separate jobs.
+
 ## Safety
 
 - Never move or consolidate the coin on the BTC (SHA256) side first; that move is replayable.

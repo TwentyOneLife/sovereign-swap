@@ -87,6 +87,18 @@ pub enum SplitError {
         dust_sat: u64,
         min_coin_sat: Option<u64>,
     },
+    /// In a job with several destinations (design 0034), the separated output to `destination` would be
+    /// under the dust limit after its share of the fees: too little value is paired with it.
+    DestinationBelowDust {
+        destination: String,
+        value_sat: u64,
+        dust_sat: u64,
+    },
+    /// More user coins in one job than [`MAX_SPLIT_COINS`] (design 0034).
+    TooManyCoins {
+        count: usize,
+        max: usize,
+    },
 }
 
 impl std::fmt::Display for SplitError {
@@ -129,6 +141,21 @@ impl std::fmt::Display for SplitError {
                 f,
                 "{output} would be {value_sat} sats, under the {dust_sat}-sat dust limit; the \
                  operator must refill the markers"
+            ),
+            SplitError::DestinationBelowDust {
+                destination,
+                value_sat,
+                dust_sat,
+            } => write!(
+                f,
+                "the separated output to {destination} would be {value_sat} sats after its share of \
+                 the fees, under the {dust_sat} sats the network relays to that address type; pair \
+                 more coins with it, or send these coins to another of your destinations"
+            ),
+            SplitError::TooManyCoins { count, max } => write!(
+                f,
+                "a split job takes at most {max} coins, this one has {count}; split the rest in \
+                 another job"
             ),
         }
     }
@@ -619,6 +646,79 @@ fn first_push(script: &bitcoin::Script) -> Option<Vec<u8>> {
     })
 }
 
+/// The most user coins one split job takes (design 0034, owner 2026-12-05): it keeps the transaction,
+/// the signing on a hardware wallet and a fee bump manageable.
+pub const MAX_SPLIT_COINS: usize = 20;
+
+/// One destination of a split job and the SHA-Coin value paired to it (design 0034).
+#[derive(Debug, Clone)]
+pub struct SplitDest {
+    pub address: Address,
+    pub sha_value_sat: u64,
+}
+
+/// What one destination of a split receives, and the fee shares taken from its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitOutput {
+    pub value_sat: u64,
+    pub fee_share_sat: u64,
+    pub network_fee_share_sat: u64,
+}
+
+/// `total` shared in proportion to `weights`, each share rounded down, the remainder added to the share
+/// of the largest weight (the first, on a tie), so the shares add up to `total` exactly. Empty weights,
+/// or weights that sum to 0, get nothing.
+pub fn proportional_shares(total: u64, weights: &[u64]) -> Vec<u64> {
+    let sum: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+    if sum == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut shares: Vec<u64> = weights
+        .iter()
+        .map(|&w| (u128::from(total) * u128::from(w) / sum) as u64)
+        .collect();
+    let rest = total - shares.iter().sum::<u64>();
+    let largest = (0..weights.len())
+        .max_by(|&a, &b| weights[a].cmp(&weights[b]).then(b.cmp(&a)))
+        .unwrap_or(0);
+    shares[largest] += rest;
+    shares
+}
+
+/// The separated outputs of a job with several destinations (design 0034): each destination receives
+/// its SHA-Coin value minus its share of the service fee `fee_sat` and of the user's network fee
+/// `user_network_fee_sat`, both shared in proportion to value ([`proportional_shares`]). Refused, naming
+/// the destination, when an output would be under its dust limit.
+pub fn split_outputs(
+    dests: &[(String, ScriptBuf, u64)],
+    fee_sat: u64,
+    user_network_fee_sat: u64,
+) -> Result<Vec<SplitOutput>, SplitError> {
+    let weights: Vec<u64> = dests.iter().map(|d| d.2).collect();
+    let fee_shares = proportional_shares(fee_sat, &weights);
+    let net_shares = proportional_shares(user_network_fee_sat, &weights);
+    dests
+        .iter()
+        .zip(fee_shares.into_iter().zip(net_shares))
+        .map(|((name, spk, value), (fee_share, net_share))| {
+            let value_sat = value.saturating_sub(fee_share).saturating_sub(net_share);
+            let dust_sat = dust_limit_sat(spk);
+            if value_sat < dust_sat {
+                return Err(SplitError::DestinationBelowDust {
+                    destination: name.clone(),
+                    value_sat,
+                    dust_sat,
+                });
+            }
+            Ok(SplitOutput {
+                value_sat,
+                fee_share_sat: fee_share,
+                network_fee_share_sat: net_share,
+            })
+        })
+        .collect()
+}
+
 /// The part of a split's network fee the user pays: what the transaction needs at the chosen rate
 /// (`needed_sat`) beyond what the consumed marker (`marker_sat`) already pays. Usually nothing: a
 /// 300-sat marker pays a two-output split in full up to about 1.35 sat/vB (design 0035).
@@ -643,7 +743,50 @@ pub fn build_split_psbt(
     fee_addr: &Address,
     needed_fee_sat: u64,
 ) -> Result<String, SplitError> {
+    let sha_value_sat = inputs
+        .iter()
+        .filter(|i| i.input.kind == CoinKind::ShaCoin)
+        .map(|i| i.input.value_sat)
+        .sum();
+    build_split_psbt_to(
+        inputs,
+        &[SplitDest {
+            address: dest.clone(),
+            sha_value_sat,
+        }],
+        fee_addr,
+        needed_fee_sat,
+    )
+}
+
+/// [`build_split_psbt`] for a job with several destinations (design 0034): one separated output per
+/// entry of `dests`, in order, then the service fee output. `dests` carries each destination's paired
+/// SHA-Coin value; together they must be exactly the SHA-Coin inputs. The service fee (0.5% of the
+/// total) and the user's part of the network fee are shared in proportion to value ([`split_outputs`]).
+/// At most [`MAX_SPLIT_COINS`] user coins.
+pub fn build_split_psbt_to(
+    inputs: &[PreparedInput],
+    dests: &[SplitDest],
+    fee_addr: &Address,
+    needed_fee_sat: u64,
+) -> Result<String, SplitError> {
     let plan = validate_split_inputs(&inputs.iter().map(|i| i.input.clone()).collect::<Vec<_>>())?;
+    let coins = inputs
+        .iter()
+        .filter(|i| i.input.kind == CoinKind::ShaCoin)
+        .count();
+    if coins > MAX_SPLIT_COINS {
+        return Err(SplitError::TooManyCoins {
+            count: coins,
+            max: MAX_SPLIT_COINS,
+        });
+    }
+    if dests.is_empty() || dests.iter().map(|d| d.sha_value_sat).sum::<u64>() != plan.sha_value_sat
+    {
+        return Err(SplitError::Malformed(
+            "the destinations' values do not add up to the coins being separated".into(),
+        ));
+    }
     let marker_sum: u64 = inputs
         .iter()
         .filter(|i| i.input.kind == CoinKind::Blake2bCoin)
@@ -654,37 +797,50 @@ pub fn build_split_psbt(
     // signed it on their device (2026-12-04, `dust-nonanchor`). Refuse here, before anything is signed.
     let min_coin_sat = min_split_value_sat(
         &fee_addr.script_pubkey(),
-        &dest.script_pubkey(),
+        &dests[0].address.script_pubkey(),
         network_fee_sat,
     );
-    let dest_value = plan
-        .sha_value_sat
-        .saturating_sub(plan.fee_sat)
-        .saturating_sub(network_fee_sat);
-    for (output, value_sat, spk, min) in [
-        (
+    let mut checks = Vec::new();
+    if let [only] = dests {
+        // One destination: the error names the smallest coin that would do.
+        checks.push((
             "your separated output",
-            dest_value,
-            dest.script_pubkey(),
-            Some(min_coin_sat),
-        ),
-        (
-            "the service fee output",
-            plan.fee_sat,
-            fee_addr.script_pubkey(),
-            Some(min_coin_sat),
-        ),
-    ] {
+            plan.sha_value_sat
+                .saturating_sub(plan.fee_sat)
+                .saturating_sub(network_fee_sat),
+            only.address.script_pubkey(),
+        ));
+    }
+    checks.push((
+        "the service fee output",
+        plan.fee_sat,
+        fee_addr.script_pubkey(),
+    ));
+    for (output, value_sat, spk) in checks {
         let dust_sat = dust_limit_sat(&spk);
         if value_sat < dust_sat {
             return Err(SplitError::BelowDust {
                 output,
                 value_sat,
                 dust_sat,
-                min_coin_sat: min,
+                min_coin_sat: Some(min_coin_sat),
             });
         }
     }
+    let shares = split_outputs(
+        &dests
+            .iter()
+            .map(|d| {
+                (
+                    d.address.to_string(),
+                    d.address.script_pubkey(),
+                    d.sha_value_sat,
+                )
+            })
+            .collect::<Vec<_>>(),
+        plan.fee_sat,
+        network_fee_sat,
+    )?;
     let input = inputs
         .iter()
         .map(|i| {
@@ -707,16 +863,18 @@ pub fn build_split_psbt(
         version: Version::TWO,
         lock_time: absolute::LockTime::ZERO,
         input,
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(dest_value),
-                script_pubkey: dest.script_pubkey(),
-            },
-            TxOut {
+        output: dests
+            .iter()
+            .zip(&shares)
+            .map(|(d, o)| TxOut {
+                value: Amount::from_sat(o.value_sat),
+                script_pubkey: d.address.script_pubkey(),
+            })
+            .chain(std::iter::once(TxOut {
                 value: Amount::from_sat(plan.fee_sat),
                 script_pubkey: fee_addr.script_pubkey(),
-            },
-        ],
+            }))
+            .collect(),
     };
     let mut psbt =
         Psbt::from_unsigned_tx(tx).map_err(|e| SplitError::Malformed(format!("psbt: {e}")))?;
@@ -1756,6 +1914,145 @@ mod tests {
             prepared(2, CoinKind::Blake2bCoin, 10_000),
         ];
         build_split_psbt(&inputs, &addr(3), &addr(4), 500).unwrap();
+    }
+
+    #[test]
+    fn proportional_shares_add_up_exactly() {
+        assert_eq!(proportional_shares(100, &[1, 1, 1]), vec![34, 33, 33]);
+        assert_eq!(proportional_shares(10, &[1, 3]), vec![2, 8]);
+        // The remainder goes to the largest weight, wherever it is.
+        assert_eq!(proportional_shares(10, &[1, 2, 4]), vec![1, 2, 7]);
+        assert_eq!(proportional_shares(0, &[5, 5]), vec![0, 0]);
+        assert_eq!(proportional_shares(7, &[0, 0]), vec![0, 0]);
+        for (total, w) in [
+            (5_001u64, vec![1_000_000u64, 3, 77_777]),
+            (u64::MAX / 4, vec![u64::MAX / 3, 1, 2]),
+        ] {
+            assert_eq!(proportional_shares(total, &w).iter().sum::<u64>(), total);
+        }
+    }
+
+    #[test]
+    fn split_outputs_name_the_destination_that_would_be_dust() {
+        let dests = vec![
+            ("big".to_owned(), spk(3), 10_000_000),
+            ("tiny".to_owned(), spk(4), 280),
+        ];
+        let err = split_outputs(&dests, 50_000, 0).unwrap_err();
+        assert!(matches!(
+            err,
+            SplitError::DestinationBelowDust { ref destination, .. } if destination == "tiny"
+        ));
+        assert!(err.to_string().contains("to tiny would be"));
+        // Each destination pays its share; the outputs and the fees add up to the coins exactly.
+        let dests = vec![
+            ("a".to_owned(), spk(3), 600_000),
+            ("b".to_owned(), spk(4), 400_000),
+        ];
+        let out = split_outputs(&dests, 5_000, 301).unwrap();
+        assert_eq!(out[0].fee_share_sat, 3_000);
+        assert_eq!(out[1].fee_share_sat, 2_000);
+        assert_eq!(
+            out[0].network_fee_share_sat + out[1].network_fee_share_sat,
+            301
+        );
+        let total: u64 = out
+            .iter()
+            .map(|o| o.value_sat + o.fee_share_sat + o.network_fee_share_sat)
+            .sum();
+        assert_eq!(total, 1_000_000);
+    }
+
+    #[test]
+    fn several_coins_to_several_destinations_in_order() {
+        use std::str::FromStr;
+        // N:N: coins 1+2 to destination 3, coin 5 to destination 4.
+        let inputs = [
+            prepared(1, CoinKind::ShaCoin, 300_000),
+            prepared(2, CoinKind::ShaCoin, 300_000),
+            prepared(5, CoinKind::ShaCoin, 400_000),
+            prepared(9, CoinKind::Blake2bCoin, 300),
+        ];
+        let dests = [
+            SplitDest {
+                address: addr(3),
+                sha_value_sat: 600_000,
+            },
+            SplitDest {
+                address: addr(4),
+                sha_value_sat: 400_000,
+            },
+        ];
+        let b64 = build_split_psbt_to(&inputs, &dests, &addr(6), 800).unwrap();
+        let tx = Psbt::from_str(&b64).unwrap().unsigned_tx;
+        assert_eq!(tx.input.len(), 4);
+        assert_eq!(tx.output.len(), 3);
+        let fee = project_fee_sat(1_000_000, FEE_BPS);
+        // The user pays 500 of the 800 needed (the marker pays 300), shared 60/40.
+        assert_eq!(tx.output[0].script_pubkey, spk(3));
+        assert_eq!(tx.output[0].value.to_sat(), 600_000 - 3_000 - 300);
+        assert_eq!(tx.output[1].script_pubkey, spk(4));
+        assert_eq!(tx.output[1].value.to_sat(), 400_000 - 2_000 - 200);
+        assert_eq!(tx.output[2].script_pubkey, spk(6));
+        assert_eq!(tx.output[2].value.to_sat(), fee);
+        let out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(1_000_000 + 300 - out, 800);
+    }
+
+    #[test]
+    fn several_coins_to_one_destination() {
+        use std::str::FromStr;
+        // N:1, and a coin far below the single-coin minimum rides along with a large one.
+        let inputs = [
+            prepared(1, CoinKind::ShaCoin, 1_000_000),
+            prepared(2, CoinKind::ShaCoin, 5_000),
+            prepared(5, CoinKind::ShaCoin, 20_000),
+            prepared(9, CoinKind::Blake2bCoin, 300),
+        ];
+        let b64 = build_split_psbt(&inputs, &addr(3), &addr(4), 250).unwrap();
+        let tx = Psbt::from_str(&b64).unwrap().unsigned_tx;
+        assert_eq!(tx.output.len(), 2);
+        assert_eq!(
+            tx.output[0].value.to_sat(),
+            1_025_000 - project_fee_sat(1_025_000, FEE_BPS)
+        );
+    }
+
+    #[test]
+    fn destination_values_must_match_the_coins() {
+        let inputs = [
+            prepared(1, CoinKind::ShaCoin, 300_000),
+            prepared(9, CoinKind::Blake2bCoin, 300),
+        ];
+        let dests = [SplitDest {
+            address: addr(3),
+            sha_value_sat: 299_999,
+        }];
+        assert!(matches!(
+            build_split_psbt_to(&inputs, &dests, &addr(4), 200),
+            Err(SplitError::Malformed(_))
+        ));
+        assert!(matches!(
+            build_split_psbt_to(&inputs, &[], &addr(4), 200),
+            Err(SplitError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_job_takes_at_most_twenty_coins() {
+        let with = |n: u8| {
+            let mut v: Vec<_> = (0..n)
+                .map(|i| prepared(10 + i, CoinKind::ShaCoin, 100_000))
+                .collect();
+            v.push(prepared(9, CoinKind::Blake2bCoin, 300));
+            v
+        };
+        assert_eq!(MAX_SPLIT_COINS, 20);
+        build_split_psbt(&with(20), &addr(3), &addr(4), 2_000).unwrap();
+        assert!(matches!(
+            build_split_psbt(&with(21), &addr(3), &addr(4), 2_000),
+            Err(SplitError::TooManyCoins { count: 21, max: 20 })
+        ));
     }
 
     #[test]

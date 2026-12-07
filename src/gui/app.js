@@ -1466,7 +1466,7 @@ function refresh(tab) {
 // ---- Split tab: separate a pre-fork coin (classify -> build -> sign -> submit -> verify). The money
 // steps are the daemon's; this is the guided, non-custodial front end. Handlers are wired once (CSP
 // forbids inline onclick), and the per-step <p> shows progress/errors. ----
-let splitJob = null; // { coin: {txid,vout}|null, job_id, txid }
+let splitJob = null; // { sources: [{label, coins:[{txid,vout,value_sat}]}]|null, job_id, txid }
 let splitWired = false;
 let splitGate = null; // set by loadSplit: re-checks which Split buttons can work (called on each status)
 let splitClear = null; // set by loadSplit: clears its fields and state
@@ -1483,10 +1483,29 @@ function splitErr(e) {
 function shortTxid(t) {
   return t.length > 14 ? t.slice(0, 8) + "…" + t.slice(-4) : t;
 }
+// The entries of a Split list field: one per line, or separated by commas or spaces.
+function splitEntries(s) {
+  return (s || "").split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
+}
+const SPLIT_MAX_COINS = 20;
+// Design 0034, the pairing rule (owner, 2026-12-04): one destination takes every source; as many
+// destinations as sources pair them in order; no destination leaves it to the daemon (only for coins in
+// the swap's own funding wallet). Any other count is a mismatch. Returns the groups as source indexes
+// with their destination index (null: none given), or an error in words.
+function splitPairing(nSources, nDests) {
+  const all = [...Array(nSources).keys()];
+  if (nDests === 0) return { groups: [{ sources: all, dest: null }] };
+  if (nDests === 1) return { groups: [{ sources: all, dest: 0 }] };
+  if (nDests === nSources) return { groups: all.map((i) => ({ sources: [i], dest: i })) };
+  return {
+    error: nSources + " source" + (nSources === 1 ? "" : "s") + " but " + nDests +
+      " destinations: give one destination for all of them, or one per source in the same order.",
+  };
+}
 function loadSplit() {
   if (splitWired) return;
   splitWired = true;
-  splitJob = { coin: null, job_id: null, txid: null };
+  splitJob = { sources: null, job_id: null, txid: null };
   const build = $("#sp-build"), step1 = $("#sp-step1"), coinsBox = $("#sp-coins");
 
   // Each step result reads as a status: green with ✓, red with ✗, plain while in progress. The symbol
@@ -1518,18 +1537,23 @@ function loadSplit() {
     why.textContent = ok === false ? "✗ " + reason : "";
     gate();
   };
-  // Addresses are checked by the daemon (checksum and network), a moment after typing stops.
+  // Addresses are checked by the daemon (checksum and network), a moment after typing stops. A list is
+  // checked entry by entry; the first bad one is named.
   const watchAddress = (el, role) => {
     let timer = null, seq = 0;
     el.addEventListener("input", () => {
       clearTimeout(timer);
-      const v = el.value.trim(), mine = ++seq;
-      if (!v) return mark(el, null, "");
+      const list = splitEntries(el.value), mine = ++seq;
+      if (!list.length) return mark(el, null, "");
       mark(el, "pending", "");
       timer = setTimeout(async () => {
         try {
-          const r = await api("POST", "/split/check-address", { address: v, role });
-          if (mine === seq) mark(el, r.valid, r.reason);
+          for (const [i, v] of list.entries()) {
+            const r = await api("POST", "/split/check-address", { address: v, role });
+            if (mine !== seq) return;
+            if (!r.valid) return mark(el, false, (list.length > 1 ? "entry " + (i + 1) + ": " : "") + r.reason);
+          }
+          mark(el, true, "");
         } catch (e) { if (mine === seq) mark(el, "unchecked", ""); } // the daemon checks at Find/Build
       }, 400);
     });
@@ -1537,11 +1561,15 @@ function loadSplit() {
   watchAddress($("#sp-addr"), "source");
   watchAddress($("#sp-dest"), "dest");
   $("#sp-coin").addEventListener("input", (ev) => {
-    const v = ev.target.value.trim();
-    if (!v) return mark(ev.target, null, "");
-    if (/^[0-9a-fA-F]{64}$/.test(v)) return mark(ev.target, false, "the output number is missing: a coin is txid:vout");
-    const ok = /^[0-9a-fA-F]{64}:\d+$/.test(v);
-    mark(ev.target, ok, "a coin looks like txid:vout, 64 hex characters, a colon and a number");
+    const list = splitEntries(ev.target.value);
+    if (!list.length) return mark(ev.target, null, "");
+    const at = (i) => (list.length > 1 ? "entry " + (i + 1) + ": " : "");
+    for (const [i, v] of list.entries()) {
+      if (/^[0-9a-fA-F]{64}$/.test(v)) return mark(ev.target, false, at(i) + "the output number is missing: a coin is txid:vout");
+      if (!/^[0-9a-fA-F]{64}:\d+$/.test(v))
+        return mark(ev.target, false, at(i) + "a coin looks like txid:vout, 64 hex characters, a colon and a number");
+    }
+    mark(ev.target, true, "");
   });
   $("#sp-signed").addEventListener("input", (ev) => {
     const v = ev.target.value.replace(/\s+/g, "");
@@ -1561,26 +1589,58 @@ function loadSplit() {
     const m = statusData && statusData.markers;
     // Only from the tab in view and only once a coin is chosen: that is when the Build gate matters, and
     // a scan reaches both nodes (several open tabs must not each scan every minute).
-    const wanted = splitJob.coin && document.visibilityState === "visible";
+    const wanted = splitJob.sources && document.visibilityState === "visible";
     if (wanted && m && m.available === 0 && Date.now() - markerScanAt > 60000) {
       markerScanAt = Date.now();
       api("POST", "/split/markers").then((r) => { statusData.markers = r; gate(); }).catch(() => {});
     }
     return m || null;
   };
+  // The job the fields describe once Find has resolved every source (design 0034): the groups to send,
+  // or why there is none. Coins of a source with nothing to protect make it a mismatch, not a skip, so
+  // the pairing the user sees is the pairing that is built.
+  const splitPlan = () => {
+    const src = splitJob.sources;
+    if (!src) return null;
+    const empty = src.findIndex((s) => !s.coins.length);
+    if (empty >= 0) return { error: "Source " + (empty + 1) + " has no coin to protect; remove it from the list." };
+    const count = src.reduce((n, s) => n + s.coins.length, 0);
+    if (count > SPLIT_MAX_COINS)
+      return { error: "A split job takes at most " + SPLIT_MAX_COINS + " coins, these sources have " + count + ". Split the rest in another job." };
+    const dests = splitEntries($("#sp-dest").value);
+    const p = splitPairing(src.length, dests.length);
+    if (p.error) return p;
+    return {
+      count,
+      groups: p.groups.map((g) => ({
+        coins: g.sources.flatMap((i) => src[i].coins.map((c) => ({ txid: c.txid, vout: c.vout }))),
+        dest: g.dest === null ? null : dests[g.dest],
+      })),
+    };
+  };
   // A button is on only when its step can work.
   const gate = () => {
     const coinV = $("#sp-coin").value.trim();
+    const addrV = $("#sp-addr").value.trim();
     const usable = (id) => fieldOk[id] === true || fieldOk[id] === "unchecked";
-    $("#sp-classify").disabled = coinV ? fieldOk["sp-coin"] !== true : !usable("sp-addr");
+    $("#sp-classify").disabled = !(coinV || addrV) || (coinV && fieldOk["sp-coin"] !== true) || (addrV && !usable("sp-addr"));
     const destOk = !$("#sp-dest").value.trim() || usable("sp-dest");
     const m = markers();
     // The user's own unsent job holds a marker that their next Build frees (`replaces`), so it does
     // not count as "none free" for them; else one Build and a reload would lock them out for the hour.
     const held = splitJob.job_id || sessionStorage.getItem("splitJob");
     const none = !!m && m.available === 0 && !held;
-    build.disabled = !splitJob.coin || !destOk || none;
-    $("#sp-build-why").textContent = splitJob.coin && none ? markerWords(m) : "";
+    const plan = splitPlan();
+    build.disabled = !plan || !!plan.error || !destOk || none;
+    $("#sp-build-why").textContent = plan && plan.error ? "✗ " + plan.error : plan && none ? markerWords(m) : "";
+    // Several coins are linked together on BTC (Blake2b): say so before Build, every time (design 0034).
+    const link = $("#sp-link");
+    const linked = plan && !plan.error && plan.count > 1;
+    link.classList.toggle("hidden", !linked);
+    link.textContent = linked
+      ? "These " + plan.count + " coins go into one transaction, so on BTC (Blake2b) anyone can see they belong together, " +
+        "whatever the destinations. BTC (SHA256) is not affected. To keep coins apart, protect them in separate jobs."
+      : "";
     $("#sp-submit").disabled = !splitJob.job_id || fieldOk["sp-signed"] !== true;
   };
   // Chain status: both chains' last block and backlog, the marker supply, and a plain explanation when
@@ -1641,13 +1701,13 @@ function loadSplit() {
 
   splitGate = () => { gate(); renderChains(); followSplit(); };
   // Any change to the inputs clears a prior coin selection.
-  const reset = () => { splitJob.coin = null; coinsBox.innerHTML = ""; step1.textContent = ""; gate(); };
+  const reset = () => { splitJob.sources = null; coinsBox.innerHTML = ""; step1.textContent = ""; gate(); };
   ["#sp-addr", "#sp-coin"].forEach((s) => $(s).addEventListener("input", reset));
   $("#sp-dest").addEventListener("input", gate);
   splitClear = () => {
     SPLIT_FIELDS.forEach((f) => { const el = $(f); el.value = ""; mark(el, null, ""); });
     // The stored job id stays: the next Build sends it as `replaces`, which frees its marker.
-    splitJob = { coin: null, job_id: null, txid: null };
+    splitJob = { sources: null, job_id: null, txid: null };
     coinsBox.innerHTML = "";
     ["#sp-step1", "#sp-step2", "#sp-step3"].forEach((id) => { $(id).textContent = ""; });
     $("#sp-sign-card").classList.add("hidden");
@@ -1658,94 +1718,94 @@ function loadSplit() {
   // txid stays for Verify.
   const clearAfterJob = () => {
     SPLIT_FIELDS.forEach((f) => { const el = $(f); el.value = ""; mark(el, null, ""); });
-    splitJob.coin = null;
+    splitJob.sources = null;
     coinsBox.innerHTML = "";
-    gate();
-  };
-  const select = (txid, vout, note) => {
-    splitJob.coin = { txid, vout: Number(vout) };
-    step1.textContent = "✓ " + note + ' Now click "Build the split".';
     gate();
   };
   const postNote = (n) => (n ? " (" + n + " other coin(s) here are post-fork and already safe.)" : "");
 
+  // Find: resolve every source to its pre-fork coins. An address gives all of its coins that need
+  // protecting; a specific coin gives itself. Sources are the addresses, then the specific coins, in
+  // the order listed (design 0034).
   $("#sp-classify").addEventListener("click", async () => {
-    coinsBox.innerHTML = ""; splitJob.coin = null; gate();
-    const coinField = ($("#sp-coin").value || "").trim();
-    const addrField = ($("#sp-addr").value || "").trim();
-    // Advanced path: a specific coin as txid:vout.
-    if (coinField) {
+    coinsBox.innerHTML = ""; splitJob.sources = null; gate();
+    const addrs = splitEntries($("#sp-addr").value);
+    const coinsIn = splitEntries($("#sp-coin").value);
+    if (!addrs.length && !coinsIn.length) { step1.textContent = "Enter your BTC (SHA256) address (or a specific coin)."; return; }
+    const bad = coinsIn.find((c) => !/^[0-9a-fA-F]{64}:\d+$/.test(c));
+    if (bad) {
       // Both parts are required. A bare txid used to become output 0, which is a different coin and
       // often an already spent one (2026-12-04).
-      const m = coinField.match(/^([0-9a-fA-F]{64}):(\d+)$/);
-      if (!m) {
-        step1.textContent = "✗ A coin is txid:vout, for example 9f86…:12. In Sparrow, UTXOs tab: right-click the coin, Copy, Transaction Output.";
-        return;
-      }
-      const txid = m[1].toLowerCase(), vout = Number(m[2]);
-      step1.textContent = "Checking the coin…";
-      try {
-        const r = await api("POST", "/split/classify", { txid, vout });
-        const amount = fmtSats(r.value_sat) + " BTC";
-        // Too small: its 0.5% service fee would be under the network's dust limit, so the node would
-        // refuse the transaction after you signed it. Say so now and keep Build off.
-        if (r.needs_split && r.too_small)
-          step1.textContent = "✗ This coin (" + amount + ") is too small for the service: the smallest coin it can separate is " +
-            fmtSats(r.min_value_sat) + " BTC. A BTC (Blake2b) wallet can separate it for free, see “How replay protection works” above.";
-        else if (r.needs_split) select(txid, vout, "Pre-fork coin of " + amount + ", it needs protecting.");
-        else step1.textContent = "This coin (" + amount + ") is already chain-specific; it does not need protecting.";
-      } catch (e) { step1.textContent = "✗ " + splitErr(e); }
+      step1.textContent = "✗ A coin is txid:vout, for example 9f86…:12. In Sparrow, UTXOs tab: right-click the coin, Copy, Transaction Output.";
       return;
     }
-    // Primary path: scan an address for its coins.
-    if (!addrField) { step1.textContent = "Enter your BTC (SHA256) address (or a specific coin)."; return; }
-    step1.textContent = "Scanning the chain for coins at this address… on mainnet this can take a few minutes.";
+    const sources = [];
+    const lines = [];
     try {
-      // The scan runs async on the node (#206: scantxoutset is minutes on mainnet). POST starts it and
-      // returns a scan id; poll until it is done (or errors / times out).
-      const start = await api("POST", "/split/scan", { address: addrField });
-      const scanId = start.scan_id;
-      let coins = null;
-      for (let i = 0; i < 220 && coins === null; i++) {
-        await new Promise((res) => setTimeout(res, 3000));
-        const st = await api("GET", "/split/scan/" + scanId);
-        if (st.status === "done") coins = st.coins || [];
-        else if (st.status === "error") throw new Error(st.error || "scan failed");
+      for (const [i, a] of addrs.entries()) {
+        step1.textContent = "Scanning the chain for coins at address " + (i + 1) + " of " + addrs.length +
+          "… on mainnet this can take a few minutes.";
+        // The scan runs async on the node (#206: scantxoutset is minutes on mainnet). POST starts it and
+        // returns a scan id; poll until it is done (or errors / times out).
+        const start = await api("POST", "/split/scan", { address: a });
+        let coins = null;
+        for (let k = 0; k < 220 && coins === null; k++) {
+          await new Promise((res) => setTimeout(res, 3000));
+          const st = await api("GET", "/split/scan/" + start.scan_id);
+          if (st.status === "done") coins = st.coins || [];
+          else if (st.status === "error") throw new Error(st.error || "scan failed");
+        }
+        if (coins === null) throw new Error("scan timed out; please try again");
+        const pre = coins.filter((c) => c.needs_split);
+        sources.push({ label: a, coins: pre.map((c) => ({ txid: c.txid, vout: c.vout, value_sat: c.value_sat })) });
+        lines.push((addrs.length + coinsIn.length > 1 ? (sources.length) + ". " : "") + shortTxid(a) + ": " +
+          (pre.length ? pre.length + " coin" + (pre.length === 1 ? "" : "s") + " to protect, " +
+            fmtSats(pre.reduce((n, c) => n + c.value_sat, 0)) + " BTC" : "no pre-fork coin to protect") +
+          postNote(coins.length - pre.length));
       }
-      if (coins === null) throw new Error("scan timed out; please try again");
-      const pre = coins.filter((c) => c.needs_split);
-      const post = coins.length - pre.length;
-      if (pre.length === 0) {
-        step1.textContent = "No pre-fork coins to protect at this address." + postNote(post);
-      } else if (pre.length === 1) {
-        select(pre[0].txid, pre[0].vout, "Found 1 coin to protect, " + fmtSats(pre[0].value_sat) + " BTC." + postNote(post));
-      } else {
-        step1.textContent = "This address has " + pre.length + " coins to protect. Pick one:" + postNote(post);
-        pre.forEach((c) => {
-          const b = document.createElement("button");
-          b.className = "ghost";
-          b.style.margin = ".25rem .25rem 0 0";
-          b.textContent = fmtSats(c.value_sat) + " BTC  (" + shortTxid(c.txid) + ":" + c.vout + ")";
-          b.addEventListener("click", () => {
-            coinsBox.querySelectorAll("button").forEach((x) => (x.style.outline = ""));
-            b.style.outline = "2px solid var(--orange)";
-            select(c.txid, c.vout, "Selected " + fmtSats(c.value_sat) + " BTC.");
-          });
-          coinsBox.appendChild(b);
-        });
+      for (const c of coinsIn) {
+        const [txid, vout] = [c.split(":")[0].toLowerCase(), Number(c.split(":")[1])];
+        step1.textContent = "Checking coin " + shortTxid(txid) + ":" + vout + "…";
+        const r = await api("POST", "/split/classify", { txid, vout });
+        const amount = fmtSats(r.value_sat) + " BTC";
+        sources.push({ label: c, coins: r.needs_split ? [{ txid, vout, value_sat: r.value_sat }] : [] });
+        lines.push((addrs.length + coinsIn.length > 1 ? (sources.length) + ". " : "") + shortTxid(txid) + ":" + vout + ": " +
+          (r.needs_split ? "pre-fork coin of " + amount + ", it needs protecting"
+            : "already chain-specific (" + amount + "), nothing to protect"));
+        // Alone, a coin too small for its 0.5% service fee to clear the dust limit cannot be separated
+        // (the node would refuse it after you signed). With other coins it rides along.
+        if (r.needs_split && r.too_small && addrs.length + coinsIn.length === 1) {
+          step1.textContent = "✗ This coin (" + amount + ") is too small for the service: the smallest coin it can separate is " +
+            fmtSats(r.min_value_sat) + " BTC. A BTC (Blake2b) wallet can separate it for free, see “How replay protection works” above.";
+          return;
+        }
       }
-    } catch (e) { step1.textContent = "✗ " + splitErr(e); }
+    } catch (e) { step1.textContent = "✗ " + splitErr(e); return; }
+    splitJob.sources = sources;
+    lines.forEach((t) => {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.style.margin = ".15rem 0";
+      p.textContent = t;
+      coinsBox.appendChild(p);
+    });
+    gate();
+    const plan = splitPlan();
+    const total = sources.reduce((n, s) => n + s.coins.length, 0);
+    if (!total) step1.textContent = "No pre-fork coins to protect here.";
+    else if (plan && plan.error) step1.textContent = "✗ " + plan.error;
+    else step1.textContent = "✓ Found " + total + " coin" + (total === 1 ? "" : "s") + ' to protect. Now click "Build the split".';
   });
 
   $("#sp-build").addEventListener("click", async () => {
-    if (!splitJob.coin) { step1.textContent = "Find or pick a coin to protect first."; return; }
-    const dest = $("#sp-dest").value.trim();
+    const plan = splitPlan();
+    if (!plan) { step1.textContent = "Find the coins to protect first."; return; }
+    if (plan.error) { step1.textContent = "✗ " + plan.error; return; }
     step1.textContent = "Building the unsigned transaction…";
     try {
-      // A destination is needed only for a coin you hold; for a coin in the swap's own hot funding
-      // wallet the daemon picks one and signs the input itself, so send dest only when you entered one.
-      const body = { sha_coins: [splitJob.coin] };
-      if (dest) body.dest = dest;
+      // A destination is needed only for coins you hold; for coins in the swap's own hot funding
+      // wallet the daemon picks one and signs the inputs itself, so send dest only when you entered one.
+      const body = { groups: plan.groups.map((g) => (g.dest ? { coins: g.coins, dest: g.dest } : { coins: g.coins })) };
       // One open job per browser session: the daemon ends the previous unsent job and frees its marker.
       const prev = splitJob.job_id || sessionStorage.getItem("splitJob");
       if (prev) body.replaces = prev;
@@ -1758,7 +1818,12 @@ function loadSplit() {
       const netFee = r.network_fee_sat > 0
         ? "network fee " + fmtSats(r.network_fee_sat) + " XBT from your coin, the rest paid by our marker" + rate + "."
         : "network fee paid by our marker" + rate + ", none from your coin.";
-      const cost = "Service fee " + fmtSats(r.fee_sat) + " XBT, " + netFee;
+      // Several destinations (design 0034): what each receives, after its share of the fees.
+      const each = (r.outputs || []).length > 1
+        ? " Each destination: " + r.outputs.map((o) => shortTxid(o.dest) + " receives " + fmtSats(o.value_sat) +
+          " XBT (service fee share " + fmtSats(o.fee_share_sat) + ", network fee share " + fmtSats(o.network_fee_share_sat) + ")").join("; ") + "."
+        : "";
+      const cost = "Service fee " + fmtSats(r.fee_sat) + " XBT, " + netFee + each;
       if (r.daemon_signed) {
         // #314: the coin is in the swap's hot funding wallet; there is no PSBT for you to sign. The
         // daemon co-signs the coin and the marker and broadcasts, so submit the built PSBT straight through.

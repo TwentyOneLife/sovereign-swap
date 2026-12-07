@@ -817,3 +817,205 @@ fn split_in_descriptor_backed_cold_funding_is_user_signed() {
         "SHA256 must reject the cold split (missing marker input)"
     );
 }
+
+/// Design 0034: several coins in one job, through the daemon. A three-coin job to one destination
+/// (N:1) and a two-coin job to two destinations (N:N, paired in order) are built, signed by the user's
+/// wallet, co-signed and broadcast; each is rejected on SHA256 for the missing marker. Also the refusals
+/// that need no node work: more than 20 coins, a coin listed twice, a destination with no coins.
+#[test]
+fn split_several_coins_per_job_through_the_daemon() {
+    const FORK: u32 = 110;
+    let Some(pair) = ForkedPair::start(FORK) else {
+        return;
+    };
+    let btc = &pair.btc;
+    let xbtc = &pair.xbtc;
+    let relay = RelayServer::new(RelayConfig::default())
+        .spawn("127.0.0.1:0")
+        .unwrap();
+    let fee_addr = xbtc.new_bech32_address();
+    let dir = std::env::temp_dir().join(format!(
+        "sovswap-split-multi-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = format!(
+        r#"{{"btc_node":"http://127.0.0.1:{bp}","xbtc_node":"http://127.0.0.1:{xp}","relays":["{relay}"],
+            "signer":"hot","btc_conf":1,"xbtc_conf":1,"margin_blocks":2,
+            "btc_rpc_user":"u","btc_rpc_pass":"p","xbtc_rpc_user":"u","xbtc_rpc_pass":"p",
+            "fee_enabled":true,"fee_xbtc_address":"{fee_addr}","split_fork_height":{FORK}}}"#,
+        bp = btc.rpc_port,
+        xp = xbtc.rpc_port,
+    );
+    std::fs::write(dir.join("settings.json"), settings).unwrap();
+    let (addr, token) = Daemon::open(&dir).unwrap().spawn().unwrap();
+
+    // Two 300-sat markers in the daemon's funding wallet, one per job.
+    let swap_wallet_name = xbtc
+        .call("listwallets", json!([]))
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .find(|w| w.starts_with("swap-") && !w.ends_with("-watch"))
+        .expect("daemon created a swap wallet")
+        .to_owned();
+    let swap = xbtc.rpc.wallet(&swap_wallet_name);
+    let swap_addr = || {
+        swap.call("getnewaddress", json!(["", "bech32"]))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut coinbases = Vec::new();
+    for _ in 0..2 {
+        xbtc.call("generatetoaddress", json!([1, swap_addr()]));
+        coinbases.push(xbtc.coinbase_txid(xbtc.height()));
+    }
+    xbtc.mine(101);
+    for cb in &coinbases {
+        xbtc.split_off_marker(&swap, cb, &swap_addr(), 300);
+    }
+
+    // Refusals before any node work.
+    let many: Vec<String> = (0..21)
+        .map(|i| format!(r#"{{"txid":"{i:064x}","vout":0}}"#))
+        .collect();
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/build",
+        &token,
+        &format!(
+            r#"{{"sha_coins":[{}],"dest":"{fee_addr}"}}"#,
+            many.join(",")
+        ),
+    );
+    assert_eq!(code, 422, "{body}");
+    assert!(body.contains("at most 20 coins"), "{body}");
+    let one = pair.xbtc.coinbase_txid(70);
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/build",
+        &token,
+        &format!(
+            r#"{{"groups":[{{"coins":[{{"txid":"{one}","vout":0}}],"dest":"{fee_addr}"}},{{"coins":[{{"txid":"{one}","vout":0}}],"dest":"{fee_addr}"}}]}}"#
+        ),
+    );
+    assert_eq!(code, 422, "{body}");
+    assert!(body.contains("listed twice"), "{body}");
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/build",
+        &token,
+        &format!(
+            r#"{{"groups":[{{"coins":[{{"txid":"{one}","vout":0}}],"dest":"{fee_addr}"}},{{"coins":[],"dest":"{fee_addr}"}}]}}"#
+        ),
+    );
+    assert_eq!(code, 422, "{body}");
+    assert!(body.contains("at least one coin"), "{body}");
+
+    // Build, user-sign, submit; return the broadcast transaction.
+    let run = |build_body: String| -> (Value, Value) {
+        let (code, body) = request(&addr, "POST", "/split/build", &token, &build_body);
+        assert_eq!(code, 200, "build failed: {body}");
+        let built: Value = serde_json::from_str(&body).unwrap();
+        let signed = xbtc
+            .wallet()
+            .call("walletprocesspsbt", json!([built["psbt"]]))
+            .unwrap();
+        let (code, body) = request(
+            &addr,
+            "POST",
+            "/split/submit",
+            &token,
+            &format!(
+                r#"{{"job_id":"{}","psbt":"{}"}}"#,
+                built["job_id"].as_str().unwrap(),
+                signed["psbt"].as_str().unwrap()
+            ),
+        );
+        assert_eq!(code, 200, "submit failed: {body}");
+        let txid = serde_json::from_str::<Value>(&body).unwrap()["txid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tx = xbtc.call("getrawtransaction", json!([txid, true]));
+        let hex = tx["hex"].as_str().unwrap();
+        let reject = btc.call("testmempoolaccept", json!([[hex]]));
+        assert_eq!(reject[0]["allowed"], json!(false), "SHA256 must reject it");
+        let reason = reject[0]["reject-reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("missing") || reason.contains("inputs-missingorspent"),
+            "SHA256 reject reason should be missing inputs, got: {reason}"
+        );
+        (built, tx)
+    };
+    let sats = |v: &Value| (v.as_f64().unwrap() * 1e8).round() as u64;
+    let coin = |h: u64| format!(r#"{{"txid":"{}","vout":0}}"#, xbtc.coinbase_txid(h));
+    let value = |h: u64| {
+        sats(
+            &xbtc.call("getrawtransaction", json!([xbtc.coinbase_txid(h), true]))["vout"][0]
+                ["value"],
+        )
+    };
+
+    // N:1: three coins, one destination. Two outputs.
+    let (v70, v71, v72) = (value(70), value(71), value(72));
+    let dest = xbtc.new_bech32_address();
+    let (built, tx) = run(format!(
+        r#"{{"sha_coins":[{},{},{}],"dest":"{dest}"}}"#,
+        coin(70),
+        coin(71),
+        coin(72)
+    ));
+    let vout = tx["vout"].as_array().unwrap();
+    assert_eq!(tx["vin"].as_array().unwrap().len(), 4, "{tx}");
+    assert_eq!(vout.len(), 2, "{tx}");
+    assert_eq!(vout[0]["scriptPubKey"]["address"], json!(dest));
+    assert_eq!(
+        sats(&vout[0]["value"]),
+        built["outputs"][0]["value_sat"].as_u64().unwrap()
+    );
+    let total = v70 + v71 + v72;
+    assert_eq!(
+        sats(&vout[0]["value"])
+            + built["fee_sat"].as_u64().unwrap()
+            + built["network_fee_sat"].as_u64().unwrap(),
+        total,
+        "{built}"
+    );
+
+    // N:N: coin 73 to the first destination, coin 74 to the second, in order. Three outputs.
+    let (d1, d2) = (xbtc.new_bech32_address(), xbtc.new_bech32_address());
+    let (built, tx) = run(format!(
+        r#"{{"groups":[{{"coins":[{}],"dest":"{d1}"}},{{"coins":[{}],"dest":"{d2}"}}]}}"#,
+        coin(73),
+        coin(74)
+    ));
+    let vout = tx["vout"].as_array().unwrap();
+    assert_eq!(vout.len(), 3, "{tx}");
+    assert_eq!(vout[0]["scriptPubKey"]["address"], json!(d1));
+    assert_eq!(vout[1]["scriptPubKey"]["address"], json!(d2));
+    assert_eq!(vout[2]["scriptPubKey"]["address"], json!(fee_addr));
+    for (i, h) in [(0usize, 73u64), (1, 74)] {
+        let o = &built["outputs"][i];
+        assert_eq!(sats(&vout[i]["value"]), o["value_sat"].as_u64().unwrap());
+        assert_eq!(
+            o["value_sat"].as_u64().unwrap()
+                + o["fee_share_sat"].as_u64().unwrap()
+                + o["network_fee_share_sat"].as_u64().unwrap(),
+            value(h),
+            "each destination pays only its own share: {built}"
+        );
+    }
+    // The job's history entry lists both destinations.
+    let (code, body) = request(&addr, "GET", "/history", &token, "");
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(&format!("{d1}, {d2}")), "{body}");
+}
