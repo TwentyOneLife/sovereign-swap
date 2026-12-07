@@ -1263,6 +1263,10 @@ pub struct SplitState {
     /// Completed splits, newest appended last (#218). `#[serde(default)]` for backward-compatible load.
     #[serde(default)]
     history: Vec<SplitRecord>,
+    /// Jobs built under the split token (design 0037 Decision 3), so a public caller can act only on
+    /// its own jobs. `#[serde(default)]`: a split.json written before this field loads unchanged.
+    #[serde(default)]
+    public_jobs: HashSet<String>,
     /// Jobs whose `/split/submit` is running right now. In memory only: a cancel must not return a
     /// marker that may be broadcast this very moment.
     #[serde(skip)]
@@ -1367,7 +1371,24 @@ impl SplitState {
         }
     }
 
+    /// Record that `job_id` was made under the split token (design 0037 Decision 3).
+    pub fn mark_public(&mut self, job_id: &str) {
+        self.public_jobs.insert(job_id.to_owned());
+    }
+
+    /// Whether `job_id` was made under the split token.
+    pub fn is_public(&self, job_id: &str) -> bool {
+        self.public_jobs.contains(job_id)
+    }
+
+    /// Release a reservation whose build failed: the marker returns to the pool and the job is gone.
+    pub fn release_job(&mut self, job_id: &str) {
+        self.pool.release(job_id);
+        self.public_jobs.remove(job_id);
+    }
+
     fn drop_job(&mut self, job_id: &str) {
+        self.public_jobs.remove(job_id);
         self.jobs.remove(job_id);
         self.meta.remove(job_id);
         self.daemon_inputs.remove(job_id);
@@ -1434,6 +1455,7 @@ impl SplitState {
         self.jobs.remove(job_id);
         self.daemon_inputs.remove(job_id);
         self.user_signed_markers.remove(job_id);
+        self.public_jobs.remove(job_id);
         self.pool.consume(job_id)
     }
 }
@@ -2483,6 +2505,44 @@ mod tests {
             "consumed marker does not return"
         );
         assert_eq!(st.pool.tainted_count(), 0);
+    }
+
+    /// A split.json written before `public_jobs` existed loads with its pool and jobs intact (a parse
+    /// failure would silently empty the pool).
+    #[test]
+    fn a_state_file_from_before_public_jobs_loads() {
+        let dir = std::env::temp_dir().join(format!("sovswap-oldstate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("split.json");
+        let t = "cd".repeat(32);
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "pool": {
+                    "available": [{"txid": t, "vout": 1, "value_sat": 1000}],
+                    "reserved": {"job1": [{"txid": t, "vout": 2, "value_sat": 1000}, 5]},
+                    "tainted": []
+                },
+                "jobs": {"job1": "00"},
+                "meta": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut st = SplitState::load(&path);
+        assert_eq!(st.pool.available_count(), 1);
+        assert_eq!(st.pool.reserved_count(), 1);
+        assert_eq!(st.job("job1"), Some("00"));
+        assert!(!st.is_public("job1"));
+        st.mark_public("job1");
+        st.save(&path).unwrap();
+        let mut back = SplitState::load(&path);
+        assert!(back.is_public("job1"));
+        back.release_job("job1");
+        assert!(!back.is_public("job1"));
+        assert_eq!(back.pool.available_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

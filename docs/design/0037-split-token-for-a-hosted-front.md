@@ -1,6 +1,6 @@
 # 0037 Split: a scoped token and public limits for a hosted front
 
-Status: proposed 2026-12-07. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
+Status: accepted 2026-12-07; change 1 (scoped token, `/split/status`, scope isolation) built. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
 [0033](0033-split-address-lookup-through-electrum.md) (the Electrum lookup) and
 [0035](0035-split-consumed-marker-or-cpfp.md) (the consumed marker). Off by default: a daemon that does
 not opt in behaves exactly as today.
@@ -51,8 +51,10 @@ current proof-of-work difficulty (Decision 6). Both scopes may call it.
 ## Decision 3: jobs and scans carry the scope that made them
 
 - Every split job and every coin scan records the scope that created it. A split-scope request for a job
-  or scan made by the operator gets 404, as if it did not exist: `GET` and `DELETE /split/scan/{id}`,
-  `/split/cancel` and `/split/submit`. The operator may act on both.
+  or scan made by the operator gets exactly the answer an unknown id gets, as if it did not exist: `GET`
+  and `DELETE /split/scan/{id}` and `/split/cancel` answer 404, `/split/submit` its existing 410. The
+  check runs before anything else in the handler (before Submit's in-progress mark, before any node
+  call). The operator may act on both.
 - Job ids made under the split scope are 128 bits and fail closed: if the random source cannot be read,
   the Build fails rather than issue a predictable id. (Today's 64-bit id ignores a read error, which
   would give every job the same id.)
