@@ -1,7 +1,7 @@
 # 0034 Split: several coins in one job
 
-Status: design, decided 2026-12-05 (cap 20 coins). Builds on [0024](0024-coin-split-replay-protection.md) and
-[0033](0033-split-address-lookup-through-electrum.md) (address lists). Not yet implemented.
+Status: decided 2026-12-05 (cap 20 coins), implemented. Builds on [0024](0024-coin-split-replay-protection.md) and
+[0033](0033-split-address-lookup-through-electrum.md) (address lists).
 
 ## Problem
 
@@ -74,3 +74,21 @@ never a mix; the history entry already stores a list of inputs.
 ## Decision
 
 Owner, 2026-12-05: a cap of 20 coins per job. Fees shared in proportion to value, as proposed.
+
+## Implementation notes
+
+- **API.** `/split/build` takes `groups`, a list of `{coins, dest}`, one separated output per group in
+  that order, then the service fee output. The single form (`sha_coins` + `dest`) stays as one group.
+  The pairing rule lives in the web app, which turns its two fields into groups; the daemon checks what
+  it is sent: at most 20 coins, no coin twice, no group without coins, a dust check per destination
+  before a marker is reserved (naming the destination). Build returns `outputs`, each destination's
+  value and fee shares.
+- **On top of the consumed marker (0035).** The outputs are the destinations and the service fee, no
+  marker change. The user's part of the network fee is what the marker does not cover, shared in
+  proportion like the service fee.
+- **Sources.** Addresses first, then specific coins, in the order listed. A source with no coin to
+  protect is not skipped: it is named and Build stays off, so the pairing the user sees is the pairing
+  that is built.
+- **A hot job** (coins in the swap's own funding wallet) gets a fresh funding-wallet address per group.
+- **History.** A job's entry lists its destinations, comma separated.
+- **Address lookup** still uses the node's `scantxoutset`, one address at a time; 0033 makes it fast.
