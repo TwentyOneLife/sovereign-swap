@@ -327,6 +327,11 @@ pub struct Settings {
     pub btc_electrum: String,
     #[serde(default)]
     pub xbtc_electrum: String,
+    /// Optional BTC (Blake2b) Electrum endpoint `host:port` used only by the split address lookup
+    /// (design 0033). It does not move the swap engine's reads, so an operator can speed up the lookup
+    /// and keep swaps on the node. Empty falls back to `xbtc_electrum`, then to the slow node scan.
+    #[serde(default)]
+    pub split_electrum: String,
     /// Tor SOCKS5 proxy used to dial an `.onion` node RPC and an `.onion` relay. One setting for both,
     /// replacing the former hardcoded default (design 0011). The StartOS Tor proxy on a node install.
     #[serde(default = "default_tor_socks")]
@@ -453,6 +458,7 @@ impl Default for Settings {
             xbtc_rpc_ca: String::new(),
             btc_electrum: String::new(),
             xbtc_electrum: String::new(),
+            split_electrum: String::new(),
             tor_socks: default_tor_socks(),
             btc_funding: FundingConfig::default(),
             xbtc_funding: FundingConfig::default(),

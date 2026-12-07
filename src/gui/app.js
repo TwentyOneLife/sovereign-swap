@@ -1732,6 +1732,8 @@ function loadSplit() {
     const addrs = splitEntries($("#sp-addr").value);
     const coinsIn = splitEntries($("#sp-coin").value);
     if (!addrs.length && !coinsIn.length) { step1.textContent = "Enter your BTC (SHA256) address (or a specific coin)."; return; }
+    // Design 0033: at most 20 addresses per Check.
+    if (addrs.length > 20) { step1.textContent = "✗ At most 20 addresses per Check (you entered " + addrs.length + ")."; return; }
     const bad = coinsIn.find((c) => !/^[0-9a-fA-F]{64}:\d+$/.test(c));
     if (bad) {
       // Both parts are required. A bare txid used to become output 0, which is a different coin and
@@ -1743,19 +1745,36 @@ function loadSplit() {
     const lines = [];
     try {
       for (const [i, a] of addrs.entries()) {
-        step1.textContent = "Scanning the chain for coins at address " + (i + 1) + " of " + addrs.length +
-          "… on mainnet this can take a few minutes.";
-        // The scan runs async on the node (#206: scantxoutset is minutes on mainnet). POST starts it and
-        // returns a scan id; poll until it is done (or errors / times out).
+        step1.textContent = "Looking up the coins at address " + (i + 1) + " of " + addrs.length + "…";
+        // With an Electrum server for BTC (Blake2b) the answer comes at once (design 0033). Without one
+        // the node scans the whole chain in the background (#206: scantxoutset, up to an hour on
+        // mainnet): POST returns a scan id, polled here with the node's progress, and it can be cancelled.
         const start = await api("POST", "/split/scan", { address: a });
-        let coins = null;
-        for (let k = 0; k < 220 && coins === null; k++) {
-          await new Promise((res) => setTimeout(res, 3000));
-          const st = await api("GET", "/split/scan/" + start.scan_id);
-          if (st.status === "done") coins = st.coins || [];
-          else if (st.status === "error") throw new Error(st.error || "scan failed");
+        let coins = start.status === "done" ? (start.coins || []) : null;
+        const cancel = $("#sp-scan-cancel");
+        let cancelled = false;
+        if (coins === null) {
+          cancel.classList.remove("hidden");
+          cancel.onclick = async () => {
+            cancelled = true;
+            try { await api("DELETE", "/split/scan/" + start.scan_id); } catch (_) { /* the poll reports it */ }
+          };
         }
-        if (coins === null) throw new Error("scan timed out; please try again");
+        try {
+          for (let k = 0; coins === null && !cancelled; k++) {
+            await new Promise((res) => setTimeout(res, 3000));
+            const st = await api("GET", "/split/scan/" + start.scan_id);
+            if (st.status === "done") coins = st.coins || [];
+            else if (st.status === "error") throw new Error(st.error === "cancelled" ? "Scan cancelled." : (st.error || "scan failed"));
+            else step1.textContent = "Scanning the whole chain for coins at address " + (i + 1) + " of " + addrs.length +
+              (st.progress != null ? ": " + Math.floor(st.progress) + "%" : "…") +
+              " This can take up to an hour; a specific coin (txid:vout) is checked at once.";
+          }
+          if (cancelled && coins === null) throw new Error("Scan cancelled.");
+        } finally {
+          cancel.classList.add("hidden");
+          cancel.onclick = null;
+        }
         const pre = coins.filter((c) => c.needs_split);
         sources.push({ label: a, coins: pre.map((c) => ({ txid: c.txid, vout: c.vout, value_sat: c.value_sat })) });
         lines.push((addrs.length + coinsIn.length > 1 ? (sources.length) + ". " : "") + shortTxid(a) + ": " +
