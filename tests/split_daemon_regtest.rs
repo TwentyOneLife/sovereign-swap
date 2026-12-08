@@ -1140,17 +1140,36 @@ fn an_address_is_looked_up_through_electrum() {
         ca = json!(cert.ca_pem),
     );
     std::fs::write(dir.join("settings.json"), settings).unwrap();
-    let (addr, token) = Daemon::open(&dir).unwrap().spawn().unwrap();
+    let token_file = dir.join("split_token");
+    let (addr, token) = Daemon::open_with(&dir, Some(&token_file))
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let public = std::fs::read_to_string(&token_file).unwrap();
+
+    // Design 0037 Decision 5: the split token gets the same Electrum lookup, and the daemon says so.
+    let lookup = |token: &str| {
+        request(
+            &addr,
+            "POST",
+            "/split/scan",
+            token,
+            &format!(r#"{{"address":"{coin_addr}"}}"#),
+        )
+    };
+    let (code, status) = request(&addr, "GET", "/split/status", &public, "");
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&status).unwrap()["electrum_lookup"],
+        json!(true)
+    );
+    let (code, public_body) = lookup(&public);
+    assert_eq!(code, 200, "a public lookup over Electrum: {public_body}");
 
     let started = Instant::now();
-    let (code, body) = request(
-        &addr,
-        "POST",
-        "/split/scan",
-        &token,
-        &format!(r#"{{"address":"{coin_addr}"}}"#),
-    );
+    let (code, body) = lookup(&token);
     assert_eq!(code, 200, "an Electrum lookup answers at once: {body}");
+    assert_eq!(public_body, body, "both scopes get the same answer");
     assert!(started.elapsed() < Duration::from_secs(10));
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["status"], json!("done"));

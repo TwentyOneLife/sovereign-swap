@@ -257,3 +257,122 @@ fn the_split_token_cannot_see_or_end_an_operator_job() {
     );
     assert_ne!(code, 410, "the operator sees its own job");
 }
+
+/// A stand-in BTC (Blake2b) node that records each JSON-RPC method it is asked and answers just enough
+/// for an address lookup to reach its scan: a regtest chain, a synced txindex, no coins.
+fn recording_node() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { continue };
+            sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the head, then the body by its Content-Length.
+            let body = loop {
+                match sock.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break Some(body.to_owned());
+                    }
+                }
+            };
+            let Some(body) = body else { continue };
+            let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let method = req["method"].as_str().unwrap_or("").to_owned();
+            log.lock().unwrap().push(method.clone());
+            let result = match method.as_str() {
+                "getblockchaininfo" => json!({"chain": "regtest", "blocks": 0}),
+                "getindexinfo" => json!({"txindex": {"synced": true, "best_block_height": 0}}),
+                "scantxoutset" => json!({"success": true, "unspents": []}),
+                _ => Value::Null,
+            };
+            let reply = json!({"result": result, "error": null, "id": req["id"]}).to_string();
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (port, seen)
+}
+
+/// Design 0037 Decision 5: with no Electrum server set, a lookup under the split token is refused with a
+/// way forward and never reaches the node, so it cannot start a node-wide `scantxoutset`. The operator's
+/// lookup still scans on the same node, which shows the setting is live and the test is not vacuous.
+#[test]
+fn a_public_lookup_without_electrum_never_reaches_the_node() {
+    let dir = fresh_dir();
+    let (port, seen) = recording_node();
+    // A complete settings file: a missing required field would load as the defaults. The SHA256 node is
+    // a closed port; only the BTC (Blake2b) node is the recorder.
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({"btc_node": "http://127.0.0.1:1", "xbtc_node": format!("http://127.0.0.1:{port}"),
+               "relays": [], "signer": "hot", "btc_conf": 1, "xbtc_conf": 1, "margin_blocks": 2,
+               "btc_rpc_user": "u", "btc_rpc_pass": "p", "xbtc_rpc_user": "u", "xbtc_rpc_pass": "p"})
+        .to_string(),
+    )
+    .unwrap();
+    let (addr, operator, split) = daemon_in(&dir);
+    let body = json!({"address": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"}).to_string();
+
+    // A background poller may ask the node for `getblockchaininfo` at any time, so the check is on the
+    // lookup's own calls: `getindexinfo` (on this node only the lookup asks it) and `scantxoutset`.
+    let lookup_calls = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "getindexinfo" || *m == "scantxoutset")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let (code, answer) = request(&addr, "POST", "/split/scan", Some(&split), &body);
+    assert_eq!(code, 503, "{answer}");
+    let v: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        v["error"],
+        json!("lookup unavailable, enter your coins as txid:vout")
+    );
+    assert!(
+        lookup_calls().is_empty(),
+        "the public lookup reached the node: {:?}",
+        lookup_calls()
+    );
+    let (_, status) = request(&addr, "GET", "/split/status", Some(&split), "");
+    assert_eq!(
+        serde_json::from_str::<Value>(&status).unwrap()["electrum_lookup"],
+        false
+    );
+
+    let (code, answer) = request(&addr, "POST", "/split/scan", Some(&operator), &body);
+    assert_eq!(code, 202, "the operator still scans on the node: {answer}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lookup_calls() != ["getindexinfo", "scantxoutset"] {
+        assert!(
+            Instant::now() < deadline,
+            "the operator scan reached the node: {:?}",
+            lookup_calls()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
