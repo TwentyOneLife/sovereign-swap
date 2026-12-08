@@ -41,6 +41,7 @@ use crate::ws::WsConn;
 
 /// How often the engine thread drives a swap forward when no command arrives.
 mod engine;
+pub mod pow;
 mod reference;
 mod types;
 // Visible to the reference signer's service module (`crate::signer_server`), which reuses the HTTP
@@ -196,6 +197,9 @@ pub struct Daemon {
     /// polls GET /split/scan/{id}. In-memory only: a scan is cheap to re-run and need not survive a
     /// restart.
     scans: Arc<Mutex<HashMap<String, ScanJob>>>,
+    /// Stamps accepted on the public split calls that cost work, so none is replayed (design 0037
+    /// Decision 6).
+    pow_seen: Mutex<pow::ReplayGuard>,
     /// An exclusive OS lock on the data dir, held for the daemon's whole life (design 0004). Two
     /// daemons on one seed and state would reuse per-swap key indices and secrets and double-broadcast,
     /// losing funds; this makes a second daemon on the same data dir refuse to start. Never read after
@@ -290,6 +294,7 @@ impl Daemon {
                 &data_dir.join("split.json"),
             ))),
             scans: Arc::new(Mutex::new(HashMap::new())),
+            pow_seen: Mutex::new(pow::ReplayGuard::default()),
             split_net: Arc::new(Mutex::new(None)),
             chains: Arc::new(Mutex::new(HashMap::new())),
             _state_lock: state_lock,
@@ -880,6 +885,13 @@ impl Daemon {
         if scope == Scope::Split && !on_split_surface(&req.method, &req.path) {
             return (403, json!({"error": "forbidden"}));
         }
+        // Design 0037 Decision 6: the public calls that cost work carry a proof-of-work stamp, checked
+        // before the body is parsed and before any node or Electrum call.
+        if scope == Scope::Split && pow::needs_stamp(&req.method, &req.path) {
+            if let Err(refusal) = self.check_stamp(req) {
+                return refusal;
+            }
+        }
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/split/status") => (200, self.split_status()),
             ("GET", "/status") => (200, self.status()),
@@ -997,9 +1009,41 @@ impl Daemon {
         scope == Scope::Operator || self.split.lock().unwrap().is_public(job_id)
     }
 
+    /// The current proof-of-work difficulty: the base, raised as public reservations fill the cap.
+    fn pow_bits(&self) -> u32 {
+        let mut st = self.split.lock().unwrap();
+        expire_split(&mut st, unix_now());
+        pow::bits_for(st.public_reserved_count(), st.public_cap())
+    }
+
+    /// Checks a public request's stamp (design 0037 Decision 6): 428 with the current difficulty and
+    /// the daemon's clock when it does not hold, so the client can stamp again; 503 busy when the
+    /// replay memory is full.
+    fn check_stamp(&self, req: &Request) -> Result<(), (u16, Value)> {
+        let bits = self.pow_bits();
+        let now = unix_now();
+        let checked = self.pow_seen.lock().unwrap().check(
+            req.headers.get("x-split-pow").map(String::as_str),
+            &req.method,
+            &req.path,
+            &req.body,
+            now,
+            bits,
+        );
+        match checked {
+            Ok(()) => Ok(()),
+            Err(pow::Refusal::Busy) => Err((503, json!({"error": PUBLIC_BUSY}))),
+            Err(r) => Err((
+                428,
+                json!({"error": r.message(), "pow_bits": bits, "now": now}),
+            )),
+        }
+    }
+
     /// `GET /split/status` (design 0037 Decision 2): what the public split page needs, from caches only
     /// (no node call): each chain's height and whether its node answers, the markers a public Build
-    /// could reserve now, and whether the fast Electrum lookup is set. Nothing about offers or funding.
+    /// could reserve now, whether the fast Electrum lookup is set, and the current proof-of-work
+    /// difficulty with the daemon's clock. Nothing about offers or funding.
     fn split_status(&self) -> Value {
         let chains = self.chains.lock().unwrap();
         let chain = |k: &str| match chains.get(k) {
@@ -1022,6 +1066,8 @@ impl Daemon {
             "chains": {"btc": btc, "xbtc": xbtc},
             "markers_available": markers_available,
             "electrum_lookup": electrum_lookup,
+            "pow_bits": self.pow_bits(),
+            "now": unix_now(),
         })
     }
 

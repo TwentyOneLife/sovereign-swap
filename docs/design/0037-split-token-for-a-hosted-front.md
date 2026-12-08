@@ -102,6 +102,38 @@ the coin cap, so it sits under the same proof of work as Build.
 - **Numbers.** The base difficulty and the step are set in the proof-of-work change, measured in a
   browser, not guessed here.
 
+**Amended when built (change 4).** The exact stamp, so the daemon and the front agree byte for byte:
+
+- **Header.** `X-Split-Pow: <t>:<nonce>`. `<t>` is unix seconds in decimal, without leading zeros;
+  `<nonce>` is 1 to 32 characters from `0-9a-z`.
+- **Preimage.** The bytes `sovereign-swap split pow v1`, `0x00`, the method, `0x00`, the path as the
+  daemon receives it, `0x00`, `<t>`, `0x00`, the 32 raw bytes of SHA-256 over the body exactly as
+  received, `0x00`, `<nonce>`. The nonce is last, so a client re-hashes only the end. The digest is
+  SHA-256 over the preimage; its leading zero bits are counted from the first byte's top bit. A fixed
+  test vector in the daemon's tests pins this; the front's tests check the same vector.
+- **The front forwards the split surface at the daemon's own paths and the body byte for byte**, and
+  filters on method and path only. Anything that rewrites the path or re-serializes the body breaks
+  every stamp.
+- **Order.** The stamp is checked right after the scope gate, before the body is parsed and before any
+  node or Electrum call: an unstamped request costs the daemon one hash.
+- **Refusals.** A missing, malformed, short, stale (outside two minutes of the daemon's clock),
+  replayed (the same digest within four minutes) or other-request stamp gets **428** with
+  `{"error", "pow_bits", "now"}`: the current difficulty and the daemon's clock, so a client with a wrong
+  clock stamps with `now` and retries once. Freshness is still judged on the daemon's clock. The replay
+  memory is bounded (100,000 digests, pruned by age); when full, a stamped request gets the busy 503.
+- **`GET /split/status`** also reports `pow_bits` and `now`.
+- **Measured** (2026-12-08, one Web Worker, an i7-7700K desktop): Chromium 156 145,000 SHA-256/s in
+  plain JavaScript and 116,000/s with WebCrypto batched 256 at a time; Firefox ESR 153 159,000/s and
+  160,000/s; Firefox ESR with the JIT off, as Tor Browser at Safer, **15,000/s** in plain JavaScript and
+  **149,000/s** with batched WebCrypto. So the front hashes with batched WebCrypto, which holds about
+  150,000/s with or without the JIT; a phone is assumed a few times slower.
+- **Difficulty.** Base `D = 16` bits: 65,536 hashes expected, about half a second on that desktop and a
+  few seconds on a slow phone. The step is one bit per **quarter** of the public cap in use, not per
+  tenth: at most `D = 20` (16 times the work) when the cap is full, where a Build gets the busy answer
+  anyway and scan and classify stay usable. One bit per tenth would reach 26 bits, about 7 minutes on the
+  desktop, which would lock out an honest visitor while doing little to the flooder the cap already
+  stops.
+
 ## Not in this note
 
 - The front's own allowlist and its connection cap to the daemon (the daemon already caps connections).
@@ -122,7 +154,8 @@ the coin cap, so it sits under the same proof of work as Build.
   flood of Builds while an operator Build still succeeds.
 - A pool persisted before the change loads.
 - Under the split token with no Electrum server, the lookup refuses and the node sees no `scantxoutset`.
-- Stamps: a missing, short, stale, replayed or other-body stamp is refused; a valid one passes.
+- Stamps: a missing, short, stale, replayed or other-body stamp is refused; a valid one passes; the
+  operator token needs none; the fixed test vector holds.
 
 ## Order of work
 
