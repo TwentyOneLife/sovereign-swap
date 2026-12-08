@@ -16,16 +16,43 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use common::ForkedPair;
-use sovereign_swap::daemon::Daemon;
+use sovereign_swap::daemon::{pow, Daemon};
 use sovereign_swap::relay_server::{RelayConfig, RelayServer};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
+/// One request; on a 428 (design 0037 Decision 6) it stamps with the difficulty and clock the daemon
+/// gave and retries once, as the front does. Only split-token calls that cost work ever get a 428.
 fn request(addr: &str, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+    let (code, answer) = request_with(addr, method, path, token, "", body);
+    if code != 428 {
+        return (code, answer);
+    }
+    let v: Value = serde_json::from_str(&answer).unwrap();
+    let (bits, now) = (v["pow_bits"].as_u64().unwrap(), v["now"].as_u64().unwrap());
+    let stamp = pow::mine(method, path, body.as_bytes(), now, bits as u32);
+    request_with(
+        addr,
+        method,
+        path,
+        token,
+        &format!("X-Split-Pow: {stamp}\r\n"),
+        body,
+    )
+}
+
+fn request_with(
+    addr: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    extra: &str,
+    body: &str,
+) -> (u16, String) {
     let mut sock = TcpStream::connect(addr).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n{extra}\
          Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         len = body.len(),
     );
@@ -1297,14 +1324,25 @@ fn public_builds_are_capped_and_the_operator_still_builds() {
             .as_u64()
             .unwrap()
     };
+    // Design 0037 Decision 6: the stamp's difficulty rises one bit per quarter of the public cap in
+    // use (cap two here: one public reservation is half the cap, two bits).
+    let pow_bits = || {
+        let (_, s) = request(&addr, "GET", "/split/status", &public, "");
+        serde_json::from_str::<Value>(&s).unwrap()["pow_bits"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(pow_bits(), 16);
 
     let (code, body) = build(&public, 75);
     assert_eq!(code, 200, "first public build: {body}");
     let first = job_of(&body);
     assert_eq!(public_room(), 1);
+    assert_eq!(pow_bits(), 18);
     let (code, body) = build(&public, 76);
     assert_eq!(code, 200, "second public build: {body}");
     assert_eq!(public_room(), 0, "half the pool is the public cap");
+    assert_eq!(pow_bits(), 20);
     let (code, body) = build(&public, 77);
     assert_eq!(code, 503, "{body}");
     assert!(body.contains("busy, try again"), "{body}");
@@ -1338,6 +1376,7 @@ fn public_builds_are_capped_and_the_operator_still_builds() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(reserved(), 2);
     assert_eq!(public_room(), 1);
+    assert_eq!(pow_bits(), 18);
     let (code, body) = build(&public, 78);
     assert_eq!(code, 200, "a freed slot is usable: {body}");
 }

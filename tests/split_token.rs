@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use sovereign_swap::daemon::Daemon;
+use sovereign_swap::daemon::{pow, Daemon};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -32,6 +32,30 @@ fn daemon_in(dir: &std::path::Path) -> (String, String, String) {
 }
 
 fn request(addr: &str, method: &str, path: &str, auth: Option<&str>, body: &str) -> (u16, String) {
+    request_with(addr, method, path, auth, "", body)
+}
+
+/// A proof-of-work stamp at the base difficulty, made now (design 0037 Decision 6).
+fn stamp(method: &str, path: &str, body: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    format!(
+        "X-Split-Pow: {}\r\n",
+        pow::mine(method, path, body.as_bytes(), now, pow::BASE_BITS)
+    )
+}
+
+/// `request` with extra header lines (each ending in CRLF).
+fn request_with(
+    addr: &str,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    extra: &str,
+    body: &str,
+) -> (u16, String) {
     let mut sock = TcpStream::connect(addr).unwrap();
     sock.set_read_timeout(Some(Duration::from_millis(800))).ok();
     let auth_line = match auth {
@@ -39,7 +63,7 @@ fn request(addr: &str, method: &str, path: &str, auth: Option<&str>, body: &str)
         None => String::new(),
     };
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth_line}Content-Length: {len}\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth_line}{extra}Content-Length: {len}\r\n\
          Connection: close\r\n\r\n{body}",
         len = body.len(),
     );
@@ -141,13 +165,22 @@ fn the_split_token_reaches_the_split_surface() {
         "/psbt/ur",
         "/psbt/from-ur",
     ] {
-        for token in [&split, &operator] {
-            assert_eq!(
-                request(&addr, "POST", path, Some(token), "not json").0,
-                400,
-                "{path}"
-            );
-        }
+        // The split token stamps the calls that cost work; the operator never does.
+        let public = if pow::needs_stamp("POST", path) {
+            stamp("POST", path, "not json")
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            request_with(&addr, "POST", path, Some(&split), &public, "not json").0,
+            400,
+            "{path}"
+        );
+        assert_eq!(
+            request(&addr, "POST", path, Some(&operator), "not json").0,
+            400,
+            "{path}"
+        );
     }
     for method in ["GET", "DELETE"] {
         assert_eq!(
@@ -167,8 +200,19 @@ fn split_status_answers_both_scopes_with_only_its_fields() {
         let v: Value = serde_json::from_str(&body).unwrap();
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["chains", "electrum_lookup", "markers_available"]);
+        assert_eq!(
+            keys,
+            [
+                "chains",
+                "electrum_lookup",
+                "markers_available",
+                "now",
+                "pow_bits"
+            ]
+        );
         assert_eq!(v["markers_available"], 0);
+        assert_eq!(v["pow_bits"], pow::BASE_BITS);
+        assert!(v["now"].as_u64().unwrap() > 1_700_000_000);
         assert_eq!(v["electrum_lookup"], false);
         // No node in this test, so neither chain answers.
         assert_eq!(
@@ -346,7 +390,14 @@ fn a_public_lookup_without_electrum_never_reaches_the_node() {
             .cloned()
             .collect::<Vec<_>>()
     };
-    let (code, answer) = request(&addr, "POST", "/split/scan", Some(&split), &body);
+    let (code, answer) = request_with(
+        &addr,
+        "POST",
+        "/split/scan",
+        Some(&split),
+        &stamp("POST", "/split/scan", &body),
+        &body,
+    );
     assert_eq!(code, 503, "{answer}");
     let v: Value = serde_json::from_str(&answer).unwrap();
     assert_eq!(
@@ -374,5 +425,66 @@ fn a_public_lookup_without_electrum_never_reaches_the_node() {
             lookup_calls()
         );
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Design 0037 Decision 6 at the HTTP level: under the split token the calls that cost work answer 428
+/// with the current difficulty and the daemon's clock until stamped; a stamp holds once, for its own
+/// request only; the operator never needs one.
+#[test]
+fn the_public_calls_that_cost_work_need_a_fresh_stamp() {
+    let dir = fresh_dir();
+    let (addr, operator, split) = daemon_in(&dir);
+    let body = "not json";
+    for path in ["/split/scan", "/split/classify", "/split/build"] {
+        // Missing, or malformed: 428 with what a client needs to stamp again.
+        for extra in ["", "X-Split-Pow: nonsense\r\n"] {
+            let (code, answer) = request_with(&addr, "POST", path, Some(&split), extra, body);
+            assert_eq!(code, 428, "{path} {extra:?}: {answer}");
+            let v: Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(v["pow_bits"], pow::BASE_BITS, "{answer}");
+            assert!(v["now"].as_u64().is_some(), "{answer}");
+            assert!(v["error"].as_str().unwrap().contains("X-Split-Pow"));
+        }
+        // Made for another body or another path: refused.
+        let other_body = stamp("POST", path, "{}");
+        assert_eq!(
+            request_with(&addr, "POST", path, Some(&split), &other_body, body).0,
+            428
+        );
+        let other_path = stamp("POST", "/split/verify", body);
+        assert_eq!(
+            request_with(&addr, "POST", path, Some(&split), &other_path, body).0,
+            428
+        );
+        // Stale: far outside the two-minute window.
+        let old = format!(
+            "X-Split-Pow: {}\r\n",
+            pow::mine("POST", path, body.as_bytes(), 1_000_000_000, pow::BASE_BITS)
+        );
+        assert_eq!(
+            request_with(&addr, "POST", path, Some(&split), &old, body).0,
+            428
+        );
+        // A valid stamp reaches the handler (the body then fails to parse), once.
+        let good = stamp("POST", path, body);
+        assert_eq!(
+            request_with(&addr, "POST", path, Some(&split), &good, body).0,
+            400,
+            "{path}"
+        );
+        let (code, answer) = request_with(&addr, "POST", path, Some(&split), &good, body);
+        assert_eq!(code, 428, "a replayed stamp: {answer}");
+        assert!(answer.contains("already used"), "{answer}");
+        // The operator needs none.
+        assert_eq!(request(&addr, "POST", path, Some(&operator), body).0, 400);
+    }
+    // The cheap calls need none under the split token either.
+    for path in ["/split/submit", "/split/cancel", "/split/verify"] {
+        assert_eq!(
+            request(&addr, "POST", path, Some(&split), body).0,
+            400,
+            "{path}"
+        );
     }
 }
