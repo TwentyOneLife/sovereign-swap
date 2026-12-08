@@ -998,8 +998,8 @@ impl Daemon {
     }
 
     /// `GET /split/status` (design 0037 Decision 2): what the public split page needs, from caches only
-    /// (no node call): each chain's height and whether its node answers, the markers a Build could
-    /// reserve now, and whether the fast Electrum lookup is set. Nothing about offers or funding.
+    /// (no node call): each chain's height and whether its node answers, the markers a public Build
+    /// could reserve now, and whether the fast Electrum lookup is set. Nothing about offers or funding.
     fn split_status(&self) -> Value {
         let chains = self.chains.lock().unwrap();
         let chain = |k: &str| match chains.get(k) {
@@ -1008,10 +1008,11 @@ impl Daemon {
         };
         let (btc, xbtc) = (chain("btc"), chain("xbtc"));
         drop(chains);
+        // What a public Build could reserve now: available markers within the public cap.
         let markers_available = {
             let mut st = self.split.lock().unwrap();
-            st.expire(unix_now(), crate::split::MARKER_RESERVATION_SECS);
-            st.pool.available_count()
+            expire_split(&mut st, unix_now());
+            st.public_room()
         };
         let electrum_lookup = {
             let st = self.state.lock().unwrap();
@@ -2126,7 +2127,14 @@ impl Daemon {
         for _ in 0..3 {
             let (job_id, marker) = {
                 let mut st = self.split.lock().unwrap();
-                st.expire(now, crate::split::MARKER_RESERVATION_SECS);
+                expire_split(&mut st, now);
+                // Public Builds may hold at most half the pool (design 0037 Decision 4); above that
+                // they wait, and the operator can still build. Also the public answer for an empty
+                // pool, so a stranger is not told about the operator's wallet.
+                if scope == Scope::Split && st.public_room() == 0 {
+                    let _ = st.save(&self.data_dir.join("split.json"));
+                    return (503, json!({"error": PUBLIC_BUSY}));
+                }
                 let Some(job_id) = new_job_id() else {
                     return (503, json!({"error": "could not read the random source"}));
                 };
@@ -2448,7 +2456,7 @@ impl Daemon {
     /// The marker pool's counts (after expiring stale reservations), for `/status` and the Split tab.
     fn marker_counts(&self) -> Value {
         let mut st = self.split.lock().unwrap();
-        st.expire(unix_now(), crate::split::MARKER_RESERVATION_SECS);
+        expire_split(&mut st, unix_now());
         json!({
             "available": st.pool.available_count(),
             "reserved": st.pool.reserved_count(),
@@ -3524,8 +3532,21 @@ fn new_job_id() -> Option<String> {
     strict_random_hex(16).ok()
 }
 
+/// Expire split reservations with both windows (design 0037 Decision 4): an hour for an operator job,
+/// fifteen minutes for a public one. Every expiry goes through here.
+fn expire_split(st: &mut crate::split::SplitState, now: u64) {
+    st.expire(
+        now,
+        crate::split::MARKER_RESERVATION_SECS,
+        crate::split::SPLIT_PUBLIC_RESERVATION_SECS,
+    );
+}
+
 /// What an unknown split job answers, also given for another scope's job, so the two cannot be told
 /// apart (design 0037 Decision 3).
+/// A public Build when the public share of the pool is in use (design 0037 Decision 4).
+const PUBLIC_BUSY: &str = "the split service is busy, try again in a few minutes";
+
 const UNKNOWN_JOB_TO_SUBMIT: &str = "unknown or expired job";
 const UNKNOWN_JOB_TO_CANCEL: &str =
     "no open job with this id (it expired, was cancelled or was broadcast)";

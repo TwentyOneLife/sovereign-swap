@@ -1048,6 +1048,11 @@ pub fn survey_wallet<S: TxSource>(
 /// an abandoned job cannot hold or drain the pool. An hour is ample for signing a PSBT out of band.
 pub const MARKER_RESERVATION_SECS: u64 = 3600;
 
+/// How long a Build under the split token holds its marker (design 0037 Decision 4): public Builds cost
+/// the caller nothing, so a short window keeps an abandoned or hostile one from holding the pool.
+/// Fifteen minutes is enough to sign one PSBT and paste it back; a failed Submit keeps it.
+pub const SPLIT_PUBLIC_RESERVATION_SECS: u64 = 15 * 60;
+
 /// The smallest coin the pool uses as a marker: 294 sats, the smallest output a refill can create to a
 /// native segwit address. The marker is consumed into the network fee (design 0035), so an input has no
 /// dust limit of its own; a marker smaller than the fee a split needs only means the user pays the rest.
@@ -1155,10 +1160,15 @@ impl MarkerPool {
     /// Release reservations older than `timeout` back to the pool; returns the freed job ids (so a
     /// caller tracking per-job state can drop them too).
     pub fn expire(&mut self, now: u64, timeout: u64) -> Vec<String> {
+        self.expire_with(now, |_| timeout)
+    }
+
+    /// [`Self::expire`] with a timeout per job, so public and operator reservations can differ.
+    pub fn expire_with(&mut self, now: u64, timeout_of: impl Fn(&str) -> u64) -> Vec<String> {
         let stale: Vec<String> = self
             .reserved
             .iter()
-            .filter(|(_, (_, at))| now.saturating_sub(*at) > timeout)
+            .filter(|(j, (_, at))| now.saturating_sub(*at) > timeout_of(j))
             .map(|(j, _)| j.clone())
             .collect();
         for j in &stale {
@@ -1364,11 +1374,47 @@ impl SplitState {
     }
 
     /// Release every job whose marker reservation has expired (user never submitted): the marker returns
-    /// to the pool and the stale job is dropped. Call before reserving.
-    pub fn expire(&mut self, now: u64, timeout: u64) {
-        for job_id in self.pool.expire(now, timeout) {
+    /// to the pool and the stale job is dropped. A job built under the split token expires after
+    /// `public_timeout`, any other after `operator_timeout` (design 0037 Decision 4). A job whose
+    /// Submit is running never expires: its marker may be on its way to the network. Call before
+    /// reserving.
+    pub fn expire(&mut self, now: u64, operator_timeout: u64, public_timeout: u64) {
+        let (public, submitting) = (&self.public_jobs, &self.submitting);
+        let stale = self.pool.expire_with(now, |j| {
+            if submitting.contains(j) {
+                u64::MAX
+            } else if public.contains(j) {
+                public_timeout
+            } else {
+                operator_timeout
+            }
+        });
+        for job_id in stale {
             self.drop_job(&job_id);
         }
+    }
+
+    /// The most reservations the split token may hold at once (design 0037 Decision 4): half of the
+    /// lendable pool (available plus reserved), rounded down, at least one. The rest stays for the
+    /// operator, so a flood of public Builds cannot lock the operator out.
+    pub fn public_cap(&self) -> usize {
+        ((self.pool.available_count() + self.pool.reserved_count()) / 2).max(1)
+    }
+
+    /// Reservations held by jobs built under the split token.
+    pub fn public_reserved_count(&self) -> usize {
+        self.public_jobs
+            .iter()
+            .filter(|j| self.pool.reserved_marker(j).is_some())
+            .count()
+    }
+
+    /// How many markers a public Build could reserve now: what is available, within the public cap.
+    pub fn public_room(&self) -> usize {
+        self.pool.available_count().min(
+            self.public_cap()
+                .saturating_sub(self.public_reserved_count()),
+        )
     }
 
     /// Record that `job_id` was made under the split token (design 0037 Decision 3).
@@ -2485,7 +2531,11 @@ mod tests {
         st.pool.add_marker(marker(1)).unwrap();
         st.pool.reserve("stale", 1_000).unwrap();
         st.set_job("stale", "aa".to_owned());
-        st.expire(1_001 + MARKER_RESERVATION_SECS, MARKER_RESERVATION_SECS);
+        st.expire(
+            1_001 + MARKER_RESERVATION_SECS,
+            MARKER_RESERVATION_SECS,
+            SPLIT_PUBLIC_RESERVATION_SECS,
+        );
         assert_eq!(st.job("stale"), None, "stale job dropped");
         assert_eq!(st.pool.available_count(), 1, "marker back in the pool");
     }
@@ -2543,6 +2593,77 @@ mod tests {
         assert!(!back.is_public("job1"));
         assert_eq!(back.pool.available_count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Design 0037 Decision 4: a public reservation expires after its short window while an operator
+    /// one made at the same time is kept for the hour.
+    #[test]
+    fn a_public_reservation_expires_first() {
+        let mut st = SplitState::default();
+        for i in 1..=3 {
+            st.pool.add_marker(marker(i)).unwrap();
+        }
+        st.pool.reserve("pub", 1_000).unwrap();
+        st.mark_public("pub");
+        st.set_job("pub", "aa".into());
+        st.pool.reserve("op", 1_000).unwrap();
+        st.set_job("op", "bb".into());
+        let (op_t, pub_t) = (MARKER_RESERVATION_SECS, SPLIT_PUBLIC_RESERVATION_SECS);
+        st.expire(1_000 + pub_t, op_t, pub_t);
+        assert!(st.job("pub").is_some(), "still inside its window");
+        st.expire(1_001 + pub_t, op_t, pub_t);
+        assert_eq!(st.job("pub"), None, "public job gone after 15 minutes");
+        assert!(!st.is_public("pub"));
+        assert!(st.job("op").is_some(), "operator job kept");
+        assert_eq!(st.pool.available_count(), 2);
+        // A job being submitted is never expired under it.
+        assert!(st.begin_submit("op"));
+        st.expire(1_001 + op_t, op_t, pub_t);
+        assert!(st.job("op").is_some(), "kept while its submit runs");
+        st.end_submit("op");
+        st.expire(1_001 + op_t, op_t, pub_t);
+        assert_eq!(st.job("op"), None);
+        assert_eq!(st.pool.available_count(), 3);
+    }
+
+    /// The public cap is half the lendable pool, at least one, and public_room never exceeds what is
+    /// available.
+    #[test]
+    fn the_public_cap_holds_half_the_pool() {
+        let mut st = SplitState::default();
+        assert_eq!(
+            (st.public_cap(), st.public_room()),
+            (1, 0),
+            "empty pool: no room"
+        );
+        st.pool.add_marker(marker(1)).unwrap();
+        assert_eq!(
+            (st.public_cap(), st.public_room()),
+            (1, 1),
+            "one marker: at least one"
+        );
+        for i in 2..=10 {
+            st.pool.add_marker(marker(i)).unwrap();
+        }
+        assert_eq!(st.public_cap(), 5);
+        let mut n = 0;
+        while st.public_room() > 0 {
+            let id = format!("p{n}");
+            st.pool.reserve(&id, 1).unwrap();
+            st.mark_public(&id);
+            n += 1;
+        }
+        assert_eq!(n, 5, "public reservations stop at half");
+        assert_eq!(
+            st.pool.available_count(),
+            5,
+            "the rest stays for the operator"
+        );
+        st.pool.reserve("op", 1).unwrap();
+        assert_eq!(st.public_reserved_count(), 5);
+        assert_eq!(st.public_room(), 0);
+        st.release_job("p0");
+        assert_eq!(st.public_room(), 1, "a released public job frees its slot");
     }
 
     #[test]

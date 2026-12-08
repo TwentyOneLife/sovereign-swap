@@ -1,6 +1,6 @@
 # 0037 Split: a scoped token and public limits for a hosted front
 
-Status: accepted 2026-12-07; change 1 (scoped token, `/split/status`, scope isolation) built. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
+Status: accepted 2026-12-07; changes 1 (scoped token, `/split/status`, scope isolation) and 2 (public reservation window and cap) built. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
 [0033](0033-split-address-lookup-through-electrum.md) (the Electrum lookup) and
 [0035](0035-split-consumed-marker-or-cpfp.md) (the consumed marker). Off by default: a daemon that does
 not opt in behaves exactly as today.
@@ -66,10 +66,13 @@ current proof-of-work difficulty (Decision 6). Both scopes may call it.
 - **Short reservation.** A Build under the split token reserves its marker for 15 minutes
   (`SPLIT_PUBLIC_RESERVATION_SECS`), not the hour an operator Build gets. A failed Submit inside the
   window keeps the reservation, so a user who pastes the wrong PSBT can try again. Cancel releases it at
-  once.
+  once. No reservation, public or operator, expires while its Submit is running: its marker may be on
+  its way to the network.
 - **A cap.** Public reservations may hold at most half of the lendable pool (available plus reserved,
   rounded down, at least one). Above the cap a public Build gets 503 with a "busy, try again in a few
-  minutes" message, and the operator can still build.
+  minutes" message, and the operator can still build. An empty pool gives a public Build the same
+  message, so a stranger is not told about the operator's funding wallet. `GET /split/status` reports
+  what a public Build could reserve now: available markers within the cap.
 - **State stays compatible.** The pool is persisted. The reservation map keeps its type; the public
   jobs are a new field with a serde default, and the expiry path takes both timeouts. Every place that
   expires reservations gets the public timeout. A test loads a state file written before this change.
