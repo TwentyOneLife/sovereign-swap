@@ -1664,6 +1664,17 @@ impl Daemon {
         let Some(address) = req["address"].as_str() else {
             return (422, json!({"error": "address required"}));
         };
+        // The split-only Electrum setting wins, so the lookup can be fast while swaps keep reading
+        // from the node (design 0033).
+        let electrum = {
+            let st = self.state.lock().unwrap();
+            split_lookup_electrum(&st.settings).to_owned()
+        };
+        // Design 0037 Decision 5: a public lookup uses Electrum only. Without a server it is refused
+        // here, before any node call, so the split token never starts a node-wide `scantxoutset`.
+        if scope == Scope::Split && electrum.is_empty() {
+            return (503, json!({ "error": LOOKUP_UNAVAILABLE }));
+        }
         let (xn, xu, xp, xca, tor, fork_height) = {
             let s = &self.state.lock().unwrap().settings;
             (
@@ -1700,12 +1711,7 @@ impl Daemon {
         }
         // Design 0033: with a BTC (Blake2b) Electrum server set, its scripthash index answers in well
         // under a second, so the lookup is a normal request: no job, no polling. Every coin it returns
-        // is checked again on the node. The address is not logged or kept. The split-only setting wins,
-        // so the lookup can be fast while swaps keep reading from the node.
-        let electrum = {
-            let st = self.state.lock().unwrap();
-            split_lookup_electrum(&st.settings).to_owned()
-        };
+        // is checked again on the node. The address is not logged or kept.
         if !electrum.is_empty() {
             return match scan_address_electrum(&electrum, &tor, &xca, &xbtc, fork_height, address) {
                 Ok(coins) => (
@@ -1715,10 +1721,11 @@ impl Daemon {
                 Err((code, e)) => (code, json!({ "error": e })),
             };
         }
-        // scantxoutset walks the whole (mainnet-sized) UTXO set and classify reads a tx per coin, which
-        // takes minutes (#199). Run it on a background thread (#206) so the request returns at once with
-        // a scan id; the GUI polls GET /split/scan/{id}. The fast checks above (address, txindex) have
-        // already run, so the job only fails on a transport error, surfaced through the job status.
+        // Only the operator gets here: the split scope was refused above. scantxoutset walks the whole
+        // (mainnet-sized) UTXO set and classify reads a tx per coin, which takes minutes (#199). Run it
+        // on a background thread (#206) so the request returns at once with a scan id; the GUI polls
+        // GET /split/scan/{id}. The fast checks above (address, txindex) have already run, so the job
+        // only fails on a transport error, surfaced through the job status.
         let address = address.to_owned();
         let Some(scan_id) = new_job_id() else {
             return (503, json!({"error": "could not read the random source"}));
@@ -3403,6 +3410,9 @@ fn too_many_coins(n: usize) -> Option<String> {
         )
     })
 }
+
+/// The answer to a lookup under the split token when no Electrum server is set (design 0037 Decision 5).
+const LOOKUP_UNAVAILABLE: &str = "lookup unavailable, enter your coins as txid:vout";
 
 /// The Electrum endpoint the split address lookup uses (design 0033): the split-only setting, else the
 /// swap engine's BTC (Blake2b) one, else none (the slow node scan).

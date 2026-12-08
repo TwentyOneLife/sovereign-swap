@@ -1,6 +1,6 @@
 # 0037 Split: a scoped token and public limits for a hosted front
 
-Status: accepted 2026-12-07; changes 1 (scoped token, `/split/status`, scope isolation) and 2 (public reservation window and cap) built. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
+Status: accepted 2026-12-07; changes 1 (scoped token, `/split/status`, scope isolation), 2 (public reservation window and cap) and 3 (Electrum-only lookup under the split token) built. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
 [0033](0033-split-address-lookup-through-electrum.md) (the Electrum lookup) and
 [0035](0035-split-consumed-marker-or-cpfp.md) (the consumed marker). Off by default: a daemon that does
 not opt in behaves exactly as today.
