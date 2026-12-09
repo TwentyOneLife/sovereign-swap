@@ -815,6 +815,11 @@ impl Daemon {
             }
         }
         let (status, body) = self.route(&req);
+        let (status, body) = if self.scope(&req) == Some(Scope::Split) {
+            public_answer(&req.path, status, body)
+        } else {
+            (status, body)
+        };
         self.write_json(&mut stream, status, &body);
     }
 
@@ -1942,6 +1947,14 @@ impl Daemon {
                 json!({"error": format!("coin {t}:{v} is listed twice")}),
             );
         }
+        // Design 0037 Decision 7: a marker is never a coin to split, in any scope. Naming one reserved
+        // for another job would spend it under that job and make its Submit fail.
+        {
+            let st = self.split.lock().unwrap();
+            if let Some((t, v)) = coins.iter().find(|(t, v)| st.pool.holds(t, *v)) {
+                return (422, json!({"error": not_splittable(t, *v)}));
+            }
+        }
         let (
             xn,
             xu,
@@ -2037,6 +2050,26 @@ impl Daemon {
         let wallet = xbtc.wallet(&wallet_name);
         let now = unix_now();
 
+        // Design 0037 Decision 7: a public caller never names a coin the funding wallet holds or
+        // watches. Under hot funding the daemon would sign it (#314); under any funding the answer
+        // would say whose it is. First every coin the wallet lists, unconfirmed included, hot or cold
+        // (a superset of `daemon_owned` below); then, per coin once it is fetched, its script, which
+        // also catches a locked coin.
+        if scope == Scope::Split {
+            let Some(listed) = try_list_unspent_from(&wallet, 0) else {
+                return (
+                    502,
+                    json!({"error": "Blake2b funding wallet: listunspent failed"}),
+                );
+            };
+            if let Some((t, v)) = coins
+                .iter()
+                .find(|(t, v)| listed.iter().any(|(lt, lv, _, _)| lt == t && lv == v))
+            {
+                return (422, json!({"error": not_splittable(t, *v)}));
+            }
+        }
+
         // #314: which of the SHA-Coins to split does OUR hot funding wallet hold? The user cannot sign
         // those (the key is on the engine host), so the daemon signs them at co-sign; the rest the user
         // signs out of band. Decide ownership now, at build, and persist it with the job so the submit
@@ -2112,9 +2145,44 @@ impl Daemon {
             let mut sha_value_sat = 0;
             for (txid, vout) in group {
                 match crate::split::prepare_input(&xbtc, fork_height, txid, *vout) {
+                    // Decision 7: a post-fork coin needs no split, and the public service splits
+                    // nothing else.
+                    Ok(p)
+                        if scope == Scope::Split
+                            && p.input.kind != crate::split::CoinKind::ShaCoin =>
+                    {
+                        return (422, json!({"error": not_splittable(txid, *vout)}));
+                    }
+                    Ok(p) if scope == Scope::Split => {
+                        match wallet_owns_script(&wallet, &p.script_pubkey, network) {
+                            Ok(false) => {
+                                sha_value_sat += p.input.value_sat;
+                                user_inputs.push(p);
+                            }
+                            Ok(true) => {
+                                return (422, json!({"error": not_splittable(txid, *vout)}));
+                            }
+                            Err(e) => {
+                                return (
+                                    502,
+                                    json!({"error": format!("Blake2b funding wallet: {e:?}")}),
+                                );
+                            }
+                        }
+                    }
                     Ok(p) => {
                         sha_value_sat += p.input.value_sat;
                         user_inputs.push(p);
+                    }
+                    // Decision 8: only "no such transaction" is about the caller's coin; any other
+                    // node failure is the service's, so it is a 502 and never rides on a 4xx.
+                    Err(crate::split::SplitError::Rpc(e))
+                        if !matches!(e, crate::rpc::RpcError::Rpc { code: -5, .. }) =>
+                    {
+                        return (
+                            502,
+                            json!({"error": format!("input {txid}:{vout}: node RPC error: {e:?}")}),
+                        );
                     }
                     Err(e) => return (422, json!({"error": format!("input {txid}:{vout}: {e}")})),
                 }
@@ -2679,17 +2747,22 @@ impl Daemon {
         if !self.job_visible(scope, job_id) {
             return (410, json!({"error": UNKNOWN_JOB_TO_SUBMIT}));
         }
+        // Design 0037 Decision 7, the second barrier: the daemon never co-signs its own coins for a
+        // public caller. Build refuses such a job, so this holds only if that check ever breaks.
+        if scope == Scope::Split && !self.split.lock().unwrap().daemon_inputs(job_id).is_empty() {
+            return (422, json!({"error": PUBLIC_NOT_SUBMITTABLE}));
+        }
         // While the submit runs the job cannot be cancelled: its marker may be on its way to the
         // network, and returning it to the pool would lend a spent coin.
         if !self.split.lock().unwrap().begin_submit(job_id) {
             return (409, json!({"error": "this job is already being submitted"}));
         }
-        let out = self.split_submit_job(job_id, signed);
+        let out = self.split_submit_job(scope, job_id, signed);
         self.split.lock().unwrap().end_submit(job_id);
         out
     }
 
-    fn split_submit_job(&self, job_id: &str, signed: &str) -> (u16, Value) {
+    fn split_submit_job(&self, scope: Scope, job_id: &str, signed: &str) -> (u16, Value) {
         let (expected, marker, owned_inputs, user_signs_marker) = {
             let st = self.split.lock().unwrap();
             let Some(expected) = st.job(job_id).map(str::to_owned) else {
@@ -2817,10 +2890,12 @@ impl Daemon {
                 let raw = format!("{e:?}");
                 // The node's own dust policy can be stricter than the standard rule checked at build.
                 if raw.contains("dust") {
-                    return (
-                        422,
-                        json!({"error": format!("the Blake2b node refused the transaction because one of its outputs is too small to relay (dust); nothing was broadcast and your coin is untouched. The coin is too small for this service ({raw})")}),
-                    );
+                    let mut text = "the Blake2b node refused the transaction because one of its outputs is too small to relay (dust); nothing was broadcast and your coin is untouched. The coin is too small for this service".to_owned();
+                    // Decision 8: the node's own reply is for the operator only.
+                    if scope == Scope::Operator {
+                        text.push_str(&format!(" ({raw})"));
+                    }
+                    return (422, json!({ "error": text }));
                 }
                 return (502, json!({"error": format!("broadcast failed: {raw}")}));
             }
@@ -3604,6 +3679,45 @@ fn expire_split(st: &mut crate::split::SplitState, now: u64) {
 const PUBLIC_BUSY: &str = "the split service is busy, try again in a few minutes";
 
 const UNKNOWN_JOB_TO_SUBMIT: &str = "unknown or expired job";
+/// Design 0037 Decision 8: the one answer a public caller gets for a failure of the service itself.
+const PUBLIC_UNREACHABLE: &str =
+    "the split service cannot reach its nodes right now, please try again later";
+/// Design 0037 Decision 7: a public job holding coins the daemon would sign.
+const PUBLIC_NOT_SUBMITTABLE: &str = "this split cannot be submitted by this service";
+
+/// Design 0037 Decision 7: one answer for every coin a caller may not name, so it does not say why.
+fn not_splittable(txid: &str, vout: u32) -> String {
+    format!("input {txid}:{vout}: this coin cannot be split by this service")
+}
+
+/// Design 0037 Decision 8: what a split-token caller is told. A 4xx is about the caller's own input
+/// and passes; a 5xx keeps its text only if that text is public. Any other is replaced, and the
+/// original goes to the operator log.
+fn public_answer(path: &str, status: u16, body: Value) -> (u16, Value) {
+    if status < 500 {
+        return (status, body);
+    }
+    let text = body["error"].as_str().unwrap_or_default();
+    if text == PUBLIC_BUSY || text == LOOKUP_UNAVAILABLE {
+        return (status, body);
+    }
+    eprintln!("split {path}: {status} {text}");
+    (status, json!({ "error": PUBLIC_UNREACHABLE }))
+}
+
+/// Whether this wallet owns or watches a script (design 0037 Decision 7). A script with no address
+/// form (a bare public key, say) cannot be asked this way; such a coin is covered by `listunspent` only.
+fn wallet_owns_script(
+    wallet: &Client,
+    script: &bitcoin::ScriptBuf,
+    network: bitcoin::Network,
+) -> Result<bool, crate::rpc::RpcError> {
+    let Ok(address) = bitcoin::Address::from_script(script, network) else {
+        return Ok(false);
+    };
+    let info = wallet.call("getaddressinfo", json!([address.to_string()]))?;
+    Ok(info["ismine"].as_bool() == Some(true) || info["iswatchonly"].as_bool() == Some(true))
+}
 const UNKNOWN_JOB_TO_CANCEL: &str =
     "no open job with this id (it expired, was cancelled or was broadcast)";
 
@@ -3640,7 +3754,12 @@ fn try_list_unspent(wallet: &Client) -> Option<Vec<(String, u32, u64)>> {
 
 /// `try_list_unspent` with each coin's address (empty when the node gives none).
 fn try_list_unspent_addressed(wallet: &Client) -> Option<Vec<(String, u32, u64, String)>> {
-    let listed = wallet.call("listunspent", json!([1])).ok()?;
+    try_list_unspent_from(wallet, 1)
+}
+
+/// `try_list_unspent_addressed` from `minconf` confirmations (0 includes the mempool).
+fn try_list_unspent_from(wallet: &Client, minconf: u32) -> Option<Vec<(String, u32, u64, String)>> {
+    let listed = wallet.call("listunspent", json!([minconf])).ok()?;
     Some(
         listed
             .as_array()?
@@ -3802,10 +3921,33 @@ fn serve_guard(bind: &str, has_basic_auth: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_is_loopback, dest_shape_error, engine_call_on, parse_listunspent, resolve_tor_socks,
-        serve_guard, split_lookup_electrum, too_many_coins, Dispatch, EngineCmd, Settings,
-        ENGINE_CALL_TIMEOUT, MAX_LOOKUP_COINS,
+        bind_is_loopback, dest_shape_error, engine_call_on, parse_listunspent, public_answer,
+        resolve_tor_socks, serve_guard, split_lookup_electrum, too_many_coins, Dispatch, EngineCmd,
+        Settings, ENGINE_CALL_TIMEOUT, LOOKUP_UNAVAILABLE, MAX_LOOKUP_COINS, PUBLIC_BUSY,
+        PUBLIC_UNREACHABLE,
     };
+
+    /// Design 0037 Decision 8: an Electrum or node failure naming its server reaches a public caller only
+    /// as the generic answer; the public 5xx texts and every 4xx pass.
+    #[test]
+    fn a_public_answer_never_carries_an_internal_error() {
+        let leak = json!({"error": "BTC (Blake2b) Electrum server: Io(ConnectionRefused) ssl://electrum.example:50002"});
+        let (code, body) = public_answer("/split/scan", 502, leak);
+        assert_eq!(code, 502);
+        assert_eq!(body, json!({ "error": PUBLIC_UNREACHABLE }));
+        for text in [PUBLIC_BUSY, LOOKUP_UNAVAILABLE] {
+            let kept = json!({ "error": text });
+            assert_eq!(
+                public_answer("/split/build", 503, kept.clone()),
+                (503, kept)
+            );
+        }
+        let mine = json!({"error": "input 11:0: this coin cannot be split by this service"});
+        assert_eq!(
+            public_answer("/split/build", 422, mine.clone()),
+            (422, mine)
+        );
+    }
     use serde_json::json;
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
