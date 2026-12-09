@@ -174,8 +174,7 @@ the configured server (a LAN host in a typical setup). Under the split token:
 - A 5xx passes through only if its text is one of the fixed public texts: the busy answer or lookup
   unavailable.
 - Any other 5xx becomes `the split service cannot reach its nodes right now, please try again later`,
-  keeping its status code. The original text goes to the operator log, with the path and status only:
-  no address and no coin.
+  keeping its status code. The original text goes to the operator log with the path and status.
 - Two 4xx answers carry node text today, so they change. A node error inside a coin check becomes a 502,
   not a 422. The dust refusal on broadcast (a 422) drops the node's raw reply under the split token.
 
