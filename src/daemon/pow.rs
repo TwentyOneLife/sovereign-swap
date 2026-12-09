@@ -131,7 +131,7 @@ impl Refusal {
             Refusal::Short => "the proof-of-work stamp does not meet the current difficulty",
             Refusal::Stale => "the proof-of-work stamp is too old or too far ahead",
             Refusal::Replayed => "the proof-of-work stamp was already used",
-            Refusal::Busy => "the split service is busy, try again in a few minutes",
+            Refusal::Busy => super::PUBLIC_BUSY,
         }
     }
 }

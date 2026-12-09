@@ -488,3 +488,126 @@ fn the_public_calls_that_cost_work_need_a_fresh_stamp() {
         );
     }
 }
+
+/// Design 0037 Decision 8: a public caller is told the service cannot reach its nodes, never which
+/// node or why; the operator keeps the detail. A 4xx about the caller's own input passes.
+#[test]
+fn a_public_caller_never_sees_an_internal_error() {
+    let dir = fresh_dir();
+    // Both nodes are closed ports.
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({"btc_node": "http://127.0.0.1:1", "xbtc_node": "http://127.0.0.1:2",
+               "relays": [], "signer": "hot", "btc_conf": 1, "xbtc_conf": 1, "margin_blocks": 2,
+               "btc_rpc_user": "u", "btc_rpc_pass": "p", "xbtc_rpc_user": "u", "xbtc_rpc_pass": "p",
+               "fee_enabled": true, "fee_xbtc_address": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"})
+        .to_string(),
+    )
+    .unwrap();
+    let (addr, operator, split) = daemon_in(&dir);
+    let generic =
+        json!("the split service cannot reach its nodes right now, please try again later");
+    let coin = format!(r#"{{"txid":"{}","vout":0}}"#, "11".repeat(32));
+    let calls = [
+        (
+            "/split/classify",
+            format!(r#"{{"txid":"{}","vout":0}}"#, "11".repeat(32)),
+        ),
+        (
+            "/split/build",
+            format!(
+                r#"{{"sha_coins":[{coin}],"dest":"bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"}}"#
+            ),
+        ),
+        (
+            "/split/verify",
+            format!(r#"{{"txid":"{}"}}"#, "22".repeat(32)),
+        ),
+        (
+            "/split/check-address",
+            r#"{"address":"bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"}"#.to_owned(),
+        ),
+    ];
+    for (path, body) in &calls {
+        let (code, answer) = request_with(
+            &addr,
+            "POST",
+            path,
+            Some(&split),
+            &stamp("POST", path, body),
+            body,
+        );
+        if code >= 500 {
+            assert_eq!(
+                serde_json::from_str::<Value>(&answer).unwrap()["error"],
+                generic,
+                "{path}: {answer}"
+            );
+        }
+        assert!(
+            !answer.contains("127.0.0.1") && !answer.contains("Connection refused"),
+            "{path} leaked: {answer}"
+        );
+    }
+    // The operator gets the detail.
+    let (path, body) = &calls[1];
+    let (code, answer) = request(&addr, "POST", path, Some(&operator), body);
+    assert!(code >= 500, "{answer}");
+    assert_ne!(
+        serde_json::from_str::<Value>(&answer).unwrap()["error"],
+        generic,
+        "{answer}"
+    );
+    // A 4xx about the caller's own input passes unchanged.
+    let body = r#"{"sha_coins":[]}"#;
+    let (code, answer) = request_with(
+        &addr,
+        "POST",
+        "/split/build",
+        Some(&split),
+        &stamp("POST", "/split/build", body),
+        body,
+    );
+    assert_eq!(code, 422, "{answer}");
+    assert!(answer.contains("sha_coins required"), "{answer}");
+
+    // The Electrum lookup: the node answers, the Electrum server is a closed port. Its error names the
+    // server, which must not reach a public caller.
+    let dir = fresh_dir();
+    let (port, _) = recording_node();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({"btc_node": "http://127.0.0.1:1", "xbtc_node": format!("http://127.0.0.1:{port}"),
+               "relays": [], "signer": "hot", "btc_conf": 1, "xbtc_conf": 1, "margin_blocks": 2,
+               "btc_rpc_user": "u", "btc_rpc_pass": "p", "xbtc_rpc_user": "u", "xbtc_rpc_pass": "p",
+               "split_electrum": "ssl://127.0.0.1:3"})
+        .to_string(),
+    )
+    .unwrap();
+    let (addr, operator, split) = daemon_in(&dir);
+    let body = json!({"address": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"}).to_string();
+    let (code, answer) = request_with(
+        &addr,
+        "POST",
+        "/split/scan",
+        Some(&split),
+        &stamp("POST", "/split/scan", &body),
+        &body,
+    );
+    assert!(code >= 500, "{answer}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap()["error"],
+        generic,
+        "{answer}"
+    );
+    assert!(
+        !answer.contains("127.0.0.1") && !answer.contains("ssl://"),
+        "{answer}"
+    );
+    let (code, answer) = request(&addr, "POST", "/split/scan", Some(&operator), &body);
+    assert!(code >= 500, "{answer}");
+    assert!(
+        answer.contains("Electrum"),
+        "the operator keeps the detail: {answer}"
+    );
+}

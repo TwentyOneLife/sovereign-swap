@@ -1380,3 +1380,204 @@ fn public_builds_are_capped_and_the_operator_still_builds() {
     let (code, body) = build(&public, 78);
     assert_eq!(code, 200, "a freed slot is usable: {body}");
 }
+
+/// Design 0037 Decision 7: a public caller names only its own pre-fork coins. A marker (in any scope),
+/// a coin the funding wallet holds, and a post-fork coin are refused with one answer and with no marker
+/// reserved; the operator still splits a hot-wallet SHA-Coin (#314).
+#[test]
+fn public_callers_cannot_name_the_operators_coins() {
+    const FORK: u32 = 110;
+    let Some(pair) = ForkedPair::start(FORK) else {
+        return;
+    };
+    let btc = &pair.btc;
+    let xbtc = &pair.xbtc;
+    let relay = RelayServer::new(RelayConfig::default())
+        .spawn("127.0.0.1:0")
+        .unwrap();
+    let fee_addr = xbtc.new_bech32_address();
+    let dir = std::env::temp_dir().join(format!(
+        "sovswap-split-coins-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = format!(
+        r#"{{"btc_node":"http://127.0.0.1:{bp}","xbtc_node":"http://127.0.0.1:{xp}","relays":["{relay}"],
+            "signer":"hot","btc_conf":1,"xbtc_conf":1,"margin_blocks":2,
+            "btc_rpc_user":"u","btc_rpc_pass":"p","xbtc_rpc_user":"u","xbtc_rpc_pass":"p",
+            "fee_enabled":true,"fee_xbtc_address":"{fee_addr}","split_fork_height":{FORK}}}"#,
+        bp = btc.rpc_port,
+        xp = xbtc.rpc_port,
+    );
+    std::fs::write(dir.join("settings.json"), settings).unwrap();
+    let token_file = dir.join("split_token");
+    let (addr, operator) = Daemon::open_with(&dir, Some(&token_file))
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let public = std::fs::read_to_string(&token_file).unwrap();
+
+    let swap_wallet_name = xbtc
+        .call("listwallets", json!([]))
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .find(|w| w.starts_with("swap-") && !w.ends_with("-watch"))
+        .expect("daemon created a swap wallet")
+        .to_owned();
+    let swap = xbtc.rpc.wallet(&swap_wallet_name);
+    let swap_addr = || {
+        swap.call("getnewaddress", json!(["", "bech32"]))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // Four 300-sat markers: the public cap is two.
+    let mut coinbases = Vec::new();
+    for _ in 0..4 {
+        xbtc.call("generatetoaddress", json!([1, swap_addr()]));
+        coinbases.push(xbtc.coinbase_txid(xbtc.height()));
+    }
+    // A post-fork coin of someone else's (not the funding wallet's).
+    xbtc.call("generatetoaddress", json!([1, xbtc.new_bech32_address()]));
+    let post = (xbtc.coinbase_txid(xbtc.height()), 0);
+    xbtc.mine(101);
+    let markers: Vec<(String, u32)> = coinbases
+        .iter()
+        .map(|cb| xbtc.split_off_marker(&swap, cb, &swap_addr(), 300))
+        .collect();
+
+    let build = |token: &str, coin: &(String, u32), dest: bool| {
+        let dest = if dest {
+            format!(r#","dest":"{}""#, xbtc.new_bech32_address())
+        } else {
+            String::new()
+        };
+        request(
+            &addr,
+            "POST",
+            "/split/build",
+            token,
+            &format!(
+                r#"{{"sha_coins":[{{"txid":"{}","vout":{}}}]{dest}}}"#,
+                coin.0, coin.1
+            ),
+        )
+    };
+    let reserved = || {
+        let (_, s) = request(&addr, "GET", "/status", &operator, "");
+        serde_json::from_str::<Value>(&s).unwrap()["markers"]["reserved"]
+            .as_u64()
+            .unwrap()
+    };
+    let refused = |what: &str, (code, body): (u16, String), coin: &(String, u32)| {
+        assert_eq!(code, 422, "{what}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"],
+            json!(format!(
+                "input {}:{}: this coin cannot be split by this service",
+                coin.0, coin.1
+            )),
+            "{what}: one answer for every refused coin"
+        );
+    };
+
+    // A stranger's own pre-fork coin builds.
+    let (code, body) = build(&public, &(xbtc.coinbase_txid(75), 0), true);
+    assert_eq!(code, 200, "a public build of a user coin: {body}");
+    let job: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reserved(), 1);
+
+    // The marker reserved for that job, named by someone else, in either scope.
+    let decoded = xbtc.call("decodepsbt", json!([job["psbt"].as_str().unwrap()]));
+    let lent = decoded["tx"]["vin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["txid"].as_str().unwrap().to_owned(),
+                i["vout"].as_u64().unwrap() as u32,
+            )
+        })
+        .find(|i| markers.contains(i))
+        .expect("the job holds one of the markers");
+    refused(
+        "public, a reserved marker",
+        build(&public, &lent, true),
+        &lent,
+    );
+    refused(
+        "operator, a reserved marker",
+        build(&operator, &lent, true),
+        &lent,
+    );
+    // A marker still in the pool.
+    let free = markers.iter().find(|m| **m != lent).unwrap();
+    refused("public, a pool marker", build(&public, free, true), free);
+    refused(
+        "public, a post-fork coin",
+        build(&public, &post, true),
+        &post,
+    );
+    assert_eq!(reserved(), 1, "no refused build reserved a marker");
+
+    // Make the funding wallet hold the pre-fork coin (as in the #314 test above).
+    let descs = xbtc
+        .wallet()
+        .call("listdescriptors", json!([true]))
+        .unwrap();
+    let to_import: Vec<Value> = descs["descriptors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            let mut e = json!({"desc": d["desc"], "timestamp": 0, "active": false});
+            if !d["range"].is_null() {
+                e["range"] = d["range"].clone();
+            }
+            e
+        })
+        .collect();
+    swap.call("importdescriptors", json!([to_import])).unwrap();
+    let sha = (pair.knots_sha_coin_txid(), 0);
+    refused(
+        "public, a hot-wallet coin, with a dest",
+        build(&public, &sha, true),
+        &sha,
+    );
+    refused(
+        "public, a hot-wallet coin, no dest",
+        build(&public, &sha, false),
+        &sha,
+    );
+    assert_eq!(reserved(), 1, "no refused build reserved a marker");
+
+    // The operator still splits its own hot-wallet SHA-Coin, signed by the daemon.
+    let (code, body) = build(&operator, &sha, false);
+    assert_eq!(code, 200, "the operator path of #314: {body}");
+    let op_job: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(op_job["daemon_signed"], json!(true), "{body}");
+
+    // And a public caller cannot submit the operator's job: it is not theirs to see.
+    let (code, body) = request(
+        &addr,
+        "POST",
+        "/split/submit",
+        &public,
+        &format!(
+            r#"{{"job_id":"{}","psbt":"{}"}}"#,
+            op_job["job_id"].as_str().unwrap(),
+            op_job["psbt"].as_str().unwrap()
+        ),
+    );
+    assert_eq!(code, 410, "{body}");
+    assert!(
+        !xbtc.call("gettxout", json!([sha.0, 0])).is_null(),
+        "the operator's coin is unspent"
+    );
+}
