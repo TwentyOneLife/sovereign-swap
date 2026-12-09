@@ -155,9 +155,22 @@ So Build refuses, before any marker is reserved:
 - **under the split token**, a coin the funding wallet lists (hot or watch-only), and a coin that is not
   a SHA-Coin (post-fork coins need no split).
 
+Ownership is asked two ways: every coin the wallet lists (`listunspent` from zero confirmations), and,
+once the coin is fetched, whether the wallet owns or watches its script (`getaddressinfo`), which also
+catches a locked coin.
+
 Every one of these gets the same answer, `input <txid>:<vout>: this coin cannot be split by this
 service`, so the answer does not say which rule refused it. Under the operator token the funding-wallet
 path of #314 is unchanged.
+
+This narrows the ownership oracle; it does not close it. Classify is public, so a caller knows whether
+a coin is pre-fork. Two tells remain:
+
+- For a pre-fork coin, "cannot be split" still means the operator holds it.
+- The marker refusal answers before any node call, so its timing may differ.
+
+Neither lets a caller move anything. Markers are post-fork, so they look like any other post-fork
+coin.
 
 Submit adds a second barrier: a public job with daemon-owned inputs is refused and never co-signed.
 Build should already prevent such a job, so this only matters if that check is ever broken.
