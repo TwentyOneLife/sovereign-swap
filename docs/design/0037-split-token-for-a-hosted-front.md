@@ -1,6 +1,6 @@
 # 0037 Split: a scoped token and public limits for a hosted front
 
-Status: accepted 2026-12-07; changes 1 (scoped token, `/split/status`, scope isolation), 2 (public reservation window and cap) and 3 (Electrum-only lookup under the split token) built. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
+Status: accepted 2026-12-07; changes 1 (scoped token, `/split/status`, scope isolation), 2 (public reservation window and cap), 3 (Electrum-only lookup under the split token) and 4 (proof of work) built. Decisions 7 and 8 (coins a public caller may name, public error answers) added 2026-12-09, change 5. Builds on [0024](0024-coin-split-replay-protection.md) (the split),
 [0033](0033-split-address-lookup-through-electrum.md) (the Electrum lookup) and
 [0035](0035-split-consumed-marker-or-cpfp.md) (the consumed marker). Off by default: a daemon that does
 not opt in behaves exactly as today.
@@ -134,11 +134,70 @@ the coin cap, so it sits under the same proof of work as Build.
   desktop, which would lock out an honest visitor while doing little to the flooder the cap already
   stops.
 
+## Decision 7: a public caller names only its own pre-fork coins
+
+Found while building the hosted front: Build checks that a named coin exists and is unspent, but not
+whose it is or what it is. Under the split token that lets a stranger:
+
+- **Spend the operator's money.** Any coin the hot funding wallet holds becomes a daemon-signed input
+  (#314). A stranger names one, takes a marker, and submits the unsigned PSBT. The daemon signs it and
+  broadcasts it. The value returns to the funding wallet, but the operator pays the network fee and loses
+  a marker each time, for about a second of proof of work.
+- **Jam other users.** A pool marker is itself a funding-wallet coin. Naming the marker reserved for
+  someone else's job and broadcasting first makes that user's Submit fail.
+- **Learn what the operator holds.** The Build answer (`daemon_signed`, no destination needed) says which
+  outpoints are the operator's.
+
+So Build refuses, before any marker is reserved:
+
+- **in any scope**, a coin the marker pool holds, available or reserved. The operator has no reason to
+  split a marker either.
+- **under the split token**, a coin the funding wallet lists (hot or watch-only), and a coin that is not
+  a SHA-Coin (post-fork coins need no split).
+
+Ownership is asked two ways: every coin the wallet lists (`listunspent` from zero confirmations), and,
+once the coin is fetched, whether the wallet owns or watches its script (`getaddressinfo`), which also
+catches a locked coin.
+
+Every one of these gets the same answer, `input <txid>:<vout>: this coin cannot be split by this
+service`, so the answer does not say which rule refused it. Under the operator token the funding-wallet
+path of #314 is unchanged.
+
+This narrows the ownership oracle; it does not close it. Classify is public, so a caller knows whether
+a coin is pre-fork. Two tells remain:
+
+- For a pre-fork coin, "cannot be split" still means the operator holds it.
+- The marker refusal answers before any node call, so its timing may differ.
+
+Neither lets a caller move anything. Markers are post-fork, so they look like any other post-fork
+coin.
+
+Submit adds a second barrier: a public job with daemon-owned inputs is refused and never co-signed.
+Build should already prevent such a job, so this only matters if that check is ever broken.
+
+## Decision 8: public callers get public error texts
+
+Several split answers carry an internal error verbatim: the node RPC transport error, `resolve funding
+wallet`, `co-sign`, `finalize`, `broadcast failed: <raw>`, and the Electrum lookup errors, which print
+the configured server (a LAN host in a typical setup). Under the split token:
+
+- One filter in `route()` checks every split-scope answer after the handler returns.
+- A 4xx passes through unchanged. Those answers are about the caller's own input: their coin, address,
+  PSBT or stamp.
+- A 5xx passes through only if its text is one of the fixed public texts: the busy answer or lookup
+  unavailable.
+- Any other 5xx becomes `the split service cannot reach its nodes right now, please try again later`,
+  keeping its status code. The original text goes to the operator log with the path and status.
+- Two 4xx answers carry node text today, so they change. A node error inside a coin check becomes a 502,
+  not a 422. The dust refusal on broadcast (a 422) drops the node's raw reply under the split token.
+
+The operator token keeps the full texts.
+
 ## Not in this note
 
 - The front's own allowlist and its connection cap to the daemon (the daemon already caps connections).
 - The front's identity and session design for public swaps.
-- Submit's adversarial test suite and review. Submit is unchanged here, but the scoped token is what that
+- Submit's adversarial test suite and review. Submit is unchanged here apart from the barrier in Decision 7, but the scoped token is what that
   suite tests against: a changed output, an extra input, a swapped or duplicated marker, a changed
   sequence or locktime, a non-ALL sighash on any input, a PSBT for another job or another scope, and a
   resubmit after cancel or after expiry.
@@ -156,9 +215,16 @@ the coin cap, so it sits under the same proof of work as Build.
 - Under the split token with no Electrum server, the lookup refuses and the node sees no `scantxoutset`.
 - Stamps: a missing, short, stale, replayed or other-body stamp is refused; a valid one passes; the
   operator token needs none; the fixed test vector holds.
+- Under the split token: a funding-wallet pre-fork coin, a post-fork coin and a marker reserved by
+  another job are each refused with the same answer and with no marker reserved. Under the operator
+  token the marker is refused and a hot-wallet SHA-Coin still splits (#314). A public build plus submit
+  of an operator coin never reaches `walletprocesspsbt`.
+- Under the split token an unreachable node or Electrum server gives the generic answer, with no host
+  in it; the operator token gets the detail.
 
 ## Order of work
 
 Four changes, each with its tests: (1) the scoped token, `/split/status` and scope isolation; (2) the
 public reservation window and cap; (3) Electrum-only lookup under the split token; (4) proof of work,
-together with the front that computes it.
+together with the front that computes it; (5) the coin rules and public error texts (Decisions 7 and 8),
+before any split token is issued.
