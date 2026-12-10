@@ -29,7 +29,7 @@ serde_json = "=1.0.157"
 # TLS for StartOS node RPC, HTTPS with a self-signed Root CA (design 0011). Pure Rust, no OpenSSL;
 # the audited `ring` provider (no aws-lc-rs, so no cmake/C toolchain). The trust store holds only the
 # user's CA, no bundled public roots: a deliberate sovereign property.
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "=2.2.0"
 
 [dev-dependencies]
